@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SIRemote</RootNamespace>
+    <AssemblyName>ServerSetup</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>DpiUnawareGdiScaled</ApplicationHighDpiMode>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- build.cmd sets the real version (1.<revision>) with -p:Version=… on every build -->
+    <Version>1.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Company>Solution Infotech</Company>
+    <Product>SI Remote</Product>
+    <AssemblyTitle>SI Remote Server Setup</AssemblyTitle>
+    <!-- 2.3: the server program's own icon (tools/make-icons.py); also used by the "SI Remote Server" desktop shortcut and the Files window -->
+    <ApplicationIcon>Assets\server.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <!-- the template for the private Secrets.cs is Secrets.cs.example; a second Secrets class would stop the build -->
+    <Compile Remove="..\Shared\*.example.cs" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
+    <!-- shows the admin window (the dashboard page) inside SI Remote Server, so no web address is ever visible -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- web\build.mjs builds this one page; the monitor serves it and the Worker serves the same page -->
+    <EmbeddedResource Include="..\..\web\portal.html" LogicalName="portal.html" />
+    <!-- 2.4: the company logo shown in the bands and the workspace panels -->
+    <EmbeddedResource Include="..\Shared\Assets\solution-infotech.png" LogicalName="solution-infotech.png" />
+    <EmbeddedResource Include="..\Shared\webfilter-adult.txt" LogicalName="webfilter-adult.txt" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\bin\middleman.exe')">
+    <EmbeddedResource Include="..\..\bin\middleman.exe" LogicalName="middleman.exe" />
+  </ItemGroup>
+
+</Project>

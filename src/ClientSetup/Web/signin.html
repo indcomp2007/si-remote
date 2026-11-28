@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'none'">
+<title>SI Remote</title>
+<link rel="stylesheet" href="signin.css">
+</head>
+<body>
+<div id="app" class="state-idle">
+
+  <!-- 2.7: "Updated to X" once after an automatic update (host: updatedTo), and the line while a downloaded update waits (host: updatePending) -->
+  <div class="upd-bar" id="upd-bar" role="status" aria-live="polite" hidden><span id="upd-bar-text"></span><button type="button" class="upd-close" id="upd-bar-close" aria-label="Close">&#215;</button></div>
+  <div class="upd-foot" id="upd-foot" role="status" hidden>An update is ready; it installs when you close SI Remote.</div>
+
+  <!-- ============ server tiles ============ -->
+  <section class="screen" id="screen-servers" aria-hidden="true">
+    <div class="band">
+      <div class="band-mark" aria-hidden="true"><img src="logo.png" alt="" draggable="false"></div>
+      <div class="band-text"><div class="band-title">SI Remote</div><div class="band-sub">Choose a server</div></div>
+    </div>
+    <div class="tiles-wrap">
+      <h1 class="tiles-title">Which server do you want to open?</h1>
+      <div class="tiles" id="tiles" role="list"></div>
+    </div>
+  </section>
+
+  <!-- ============ sign-in ============ -->
+  <!-- one column (the window is a small sign-in box, 2.4): the brand panel on top, the form below -->
+  <section class="screen" id="screen-signin" aria-hidden="true">
+    <div class="card card-signin">
+      <header class="brand" id="brand">
+        <div class="brand-logo" id="brand-logo"></div>
+        <div class="brand-text">
+          <div class="brand-name" id="brand-name"></div>
+          <div class="brand-welcome" id="brand-welcome"></div>
+        </div>
+        <div class="brand-by" id="brand-by" aria-label="by Solution Infotech"><span>by</span><img src="logo.png" alt="Solution Infotech" draggable="false"></div>
+        <div class="brand-foot">SI Remote</div>
+      </header>
+      <form class="form" id="form" autocomplete="off" novalidate>
+        <h1 class="form-title">Sign in</h1>
+        <p class="form-sub" id="form-sub"></p>
+        <div class="alert" id="alert" role="alert" aria-live="assertive"><span class="alert-bar"></span><span id="alert-text"></span></div>
+        <label class="field">
+          <span class="field-label">User name</span>
+          <input id="user" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="200">
+        </label>
+        <label class="field">
+          <span class="field-label">Password</span>
+          <span class="pw-wrap">
+            <input id="password" type="password" autocomplete="off" maxlength="200">
+            <button type="button" class="eye" id="eye" aria-label="Show password" title="Show password" tabindex="0">
+              <svg class="eye-open" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg class="eye-closed" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>
+            </button>
+          </span>
+        </label>
+        <label class="check" id="remember-row">
+          <input type="checkbox" id="remember"><span class="check-box" aria-hidden="true"></span><span>Remember my sign-in on this PC</span>
+        </label>
+        <button type="submit" class="btn btn-primary" id="connect">Connect</button>
+        <div class="links">
+          <a href="#" id="link-switch" class="link">Use a different sign-in</a>
+          <a href="#" id="link-forget" class="link">Forget the saved sign-in</a>
+          <a href="#" id="link-change" class="link">Change server</a>
+          <a href="#" id="link-care" class="link link-care">Ask for help</a>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============ checking / connecting ============ -->
+  <section class="screen" id="screen-busy" aria-hidden="true">
+    <div class="busy">
+      <div class="busy-logo" id="busy-logo"></div>
+      <div class="spinner" aria-hidden="true"></div>
+      <div class="busy-text" id="busy-text" aria-live="polite"></div>
+      <button type="button" class="btn btn-ghost" id="busy-cancel">Cancel</button>
+    </div>
+  </section>
+
+  <!-- ============ failed ============ -->
+  <section class="screen" id="screen-failed" aria-hidden="true">
+    <div class="card card-failed">
+      <div class="failed-bar"></div>
+      <div class="failed-body">
+        <h1 class="form-title">Could not connect</h1>
+        <p class="failed-text" id="failed-text"></p>
+        <div class="failed-actions">
+          <button type="button" class="btn btn-primary" id="failed-retry">Try again</button>
+          <button type="button" class="btn btn-secondary" id="failed-back">Back to sign-in</button>
+        </div>
+        <a href="#" class="link failed-mstsc" id="failed-mstsc">Open with Remote Desktop instead</a>
+        <a href="#" class="link failed-diag" id="failed-diag">Why can't I connect?</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ paused ============ -->
+  <section class="screen" id="screen-paused" aria-hidden="true">
+    <div class="card card-paused">
+      <div class="paused-body">
+        <div class="clock" aria-hidden="true"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="19"/><path d="M24 12v12l8 5"/></svg></div>
+        <h1 class="form-title" id="paused-title">Please wait</h1>
+        <p class="paused-text" id="paused-text"></p>
+        <div class="count" id="count" aria-live="off">0:30</div>
+        <div class="count-track"><div class="count-fill" id="count-fill"></div></div>
+        <button type="button" class="btn btn-secondary" id="paused-back">Back</button>
+      </div>
+    </div>
+  </section>
+
+</div>
+<script src="signin.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# Secrets (see NOT-INCLUDED.txt)
+release-push.txt
+src/Shared/Secrets.cs
+.dev.vars
+.env*
+
+# Large / generated
+bin/middleman.exe
+bin/cloudflared.exe
+mobile/android/
+node_modules/
+obj/
+.wrangler/

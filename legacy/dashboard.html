@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Server Monitor Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+<style>
+:root {
+  --bg:       #0f1117;
+  --surface:  #1a1d27;
+  --surface2: #232636;
+  --border:   #2e3347;
+  --accent:   #4f8ef7;
+  --accent2:  #7c3aed;
+  --green:    #22c55e;
+  --red:      #ef4444;
+  --yellow:   #f59e0b;
+  --text:     #e2e8f0;
+  --muted:    #64748b;
+  --radius:   12px;
+}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;}
+
+/* ── Top bar ── */
+.topbar{display:flex;align-items:center;justify-content:space-between;padding:0 28px;height:64px;background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100;}
+.topbar-left{display:flex;align-items:center;gap:14px;}
+.logo{font-size:1.3rem;font-weight:700;color:var(--accent);letter-spacing:-.5px;}
+.logo i{margin-right:8px;}
+.server-badge{background:var(--surface2);border:1px solid var(--border);padding:4px 12px;border-radius:20px;font-size:.82rem;color:var(--muted);}
+.server-badge span{color:var(--text);font-weight:600;}
+.status-pill{display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--muted);padding:4px 14px;background:var(--surface2);border:1px solid var(--border);border-radius:20px;}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);animation:pulse 2s infinite;}
+.dot.stale{background:var(--yellow);animation:none;}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.topbar-right{display:flex;align-items:center;gap:12px;}
+.btn{padding:7px 16px;border-radius:8px;border:none;cursor:pointer;font-size:.82rem;font-weight:600;display:flex;align-items:center;gap:6px;transition:opacity .15s,transform .1s;}
+.btn:hover{opacity:.85;transform:translateY(-1px);}
+.btn:active{transform:translateY(0);}
+.btn-primary{background:var(--accent);color:#fff;}
+.btn-secondary{background:var(--surface2);color:var(--text);border:1px solid var(--border);}
+.btn-success{background:#166534;color:#bbf7d0;border:1px solid #15803d;}
+.refresh-timer{font-size:.75rem;color:var(--muted);min-width:60px;text-align:center;}
+
+/* ── Layout ── */
+.main{padding:24px 28px;max-width:1600px;margin:0 auto;}
+
+/* ── Stat cards ── */
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:24px;}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px 22px;display:flex;align-items:center;gap:18px;transition:border-color .2s;}
+.card:hover{border-color:var(--accent);}
+.card-icon{width:48px;height:48px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:1.3rem;flex-shrink:0;}
+.card-icon.blue  {background:rgba(79,142,247,.15);color:var(--accent);}
+.card-icon.green {background:rgba(34,197,94,.15); color:var(--green);}
+.card-icon.purple{background:rgba(124,58,237,.15);color:var(--accent2);}
+.card-icon.orange{background:rgba(245,158,11,.15);color:var(--yellow);}
+.card-icon.red   {background:rgba(239,68,68,.15); color:var(--red);}
+.card-info{flex:1;min-width:0;}
+.card-label{font-size:.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;}
+.card-value{font-size:1.6rem;font-weight:700;line-height:1.2;margin-top:2px;}
+.card-sub  {font-size:.75rem;color:var(--muted);margin-top:2px;}
+.bar-wrap{margin-top:8px;background:var(--surface2);border-radius:4px;height:5px;overflow:hidden;}
+.bar-fill{height:100%;border-radius:4px;transition:width .5s;}
+
+/* ── Sections ── */
+.sections{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:24px;}
+@media(max-width:1100px){.sections{grid-template-columns:1fr;}}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;}
+.panel-header{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:10px;}
+.panel-title{font-size:.9rem;font-weight:700;display:flex;align-items:center;gap:8px;}
+.panel-title i{color:var(--accent);}
+.badge{padding:2px 9px;border-radius:12px;font-size:.72rem;font-weight:700;background:rgba(79,142,247,.15);color:var(--accent);}
+.badge.green{background:rgba(34,197,94,.15);color:var(--green);}
+
+/* ── Tables ── */
+.table-wrap{overflow-x:auto;max-height:360px;overflow-y:auto;}
+.table-wrap::-webkit-scrollbar{width:5px;height:5px;}
+.table-wrap::-webkit-scrollbar-track{background:transparent;}
+.table-wrap::-webkit-scrollbar-thumb{background:var(--border);border-radius:10px;}
+table{width:100%;border-collapse:collapse;font-size:.83rem;}
+thead th{padding:10px 14px;text-align:left;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--surface2);position:sticky;top:0;z-index:1;white-space:nowrap;}
+tbody td{padding:10px 14px;border-bottom:1px solid var(--border);white-space:nowrap;}
+tbody tr:last-child td{border-bottom:none;}
+tbody tr:hover td{background:rgba(255,255,255,.03);}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:12px;font-size:.75rem;font-weight:600;}
+.pill.active     {background:rgba(34,197,94,.15); color:var(--green);}
+.pill.disc       {background:rgba(239,68,68,.15); color:var(--red);}
+.pill.idle       {background:rgba(245,158,11,.15);color:var(--yellow);}
+.pill.login      {background:rgba(34,197,94,.15); color:#4ade80;}
+.pill.logout     {background:rgba(239,68,68,.12); color:#f87171;}
+.pill.remote     {background:rgba(79,142,247,.15);color:var(--accent);}
+.pill.interactive{background:rgba(124,58,237,.15);color:#a78bfa;}
+.avatar{width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;font-weight:700;color:#fff;flex-shrink:0;}
+.user-cell{display:flex;align-items:center;gap:10px;}
+
+/* ── Clickable username ── */
+.user-link{cursor:pointer;font-weight:600;text-decoration:none;color:var(--text);border-bottom:1px dashed var(--border);transition:color .15s,border-color .15s;}
+.user-link:hover{color:var(--accent);border-color:var(--accent);}
+
+/* ── Charts ── */
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:24px;}
+@media(max-width:900px){.charts{grid-template-columns:1fr;}}
+.chart-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;}
+.chart-title{font-size:.9rem;font-weight:700;margin-bottom:16px;display:flex;align-items:center;gap:8px;}
+.chart-title i{color:var(--accent);}
+canvas{max-height:220px;}
+
+/* ── Disk ── */
+.disk-row{display:flex;align-items:center;gap:12px;margin-bottom:10px;}
+.disk-label{width:32px;font-size:.78rem;font-weight:700;color:var(--accent);}
+.disk-bar-wrap{flex:1;background:var(--surface2);border-radius:6px;height:10px;overflow:hidden;}
+.disk-bar{height:100%;border-radius:6px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .5s;}
+.disk-info{font-size:.75rem;color:var(--muted);min-width:110px;text-align:right;}
+
+/* ── Full panel ── */
+.panel-full{margin-bottom:24px;}
+.filter-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.search-box{flex:1;min-width:180px;padding:7px 12px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:.83rem;outline:none;transition:border-color .15s;}
+.search-box:focus{border-color:var(--accent);}
+.filter-btn{padding:6px 13px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--muted);font-size:.78rem;cursor:pointer;font-weight:600;transition:all .15s;}
+.filter-btn.active,.filter-btn:hover{background:var(--accent);color:#fff;border-color:var(--accent);}
+
+/* ════════════════════════════════════════════════
+   USER PROFILE DRAWER
+════════════════════════════════════════════════ */
+.drawer-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200;opacity:0;pointer-events:none;transition:opacity .3s;}
+.drawer-overlay.open{opacity:1;pointer-events:all;}
+
+.drawer{position:fixed;top:0;right:0;height:100vh;width:520px;max-width:95vw;background:var(--surface);border-left:1px solid var(--border);z-index:201;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .35s cubic-bezier(.4,0,.2,1);}
+.drawer.open{transform:translateX(0);}
+
+/* Drawer header */
+.drawer-head{padding:20px 22px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:16px;flex-shrink:0;}
+.drawer-avatar{width:52px;height:52px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:1.4rem;font-weight:800;color:#fff;flex-shrink:0;}
+.drawer-user-info{flex:1;min-width:0;}
+.drawer-username{font-size:1.1rem;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.drawer-meta{font-size:.78rem;color:var(--muted);margin-top:2px;}
+.drawer-close{width:34px;height:34px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:.9rem;transition:all .15s;flex-shrink:0;}
+.drawer-close:hover{background:var(--red);color:#fff;border-color:var(--red);}
+
+/* Drawer body */
+.drawer-body{flex:1;overflow-y:auto;padding:20px 22px;}
+.drawer-body::-webkit-scrollbar{width:4px;}
+.drawer-body::-webkit-scrollbar-track{background:transparent;}
+.drawer-body::-webkit-scrollbar-thumb{background:var(--border);border-radius:10px;}
+
+/* Profile stat row */
+.profile-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:20px;}
+.pstat{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;text-align:center;}
+.pstat-val{font-size:1.4rem;font-weight:700;color:var(--text);}
+.pstat-lbl{font-size:.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-top:2px;}
+
+/* Timeline */
+.section-label{font-size:.75rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:18px 0 10px;}
+
+.timeline{display:flex;flex-direction:column;gap:0;}
+.tl-item{display:flex;gap:14px;padding:10px 0;border-bottom:1px solid var(--border);position:relative;}
+.tl-item:last-child{border-bottom:none;}
+.tl-dot{width:10px;height:10px;border-radius:50%;flex-shrink:0;margin-top:5px;}
+.tl-dot.login {background:var(--green);}
+.tl-dot.logout{background:var(--red);}
+.tl-line{position:absolute;left:4px;top:22px;bottom:-10px;width:2px;background:var(--border);}
+.tl-item:last-child .tl-line{display:none;}
+.tl-content{flex:1;min-width:0;}
+.tl-event{font-size:.82rem;font-weight:600;display:flex;align-items:center;gap:8px;}
+.tl-time {font-size:.75rem;color:var(--muted);margin-top:2px;}
+.tl-detail{font-size:.75rem;color:var(--muted);margin-top:3px;}
+
+/* IP tags */
+.ip-tags{display:flex;flex-wrap:wrap;gap:8px;}
+.ip-tag{padding:4px 12px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);font-size:.78rem;font-family:monospace;color:var(--accent);}
+
+/* Session pairs */
+.session-card{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px;}
+.session-card-row{display:flex;align-items:center;gap:10px;font-size:.8rem;}
+.session-card-row+.session-card-row{margin-top:6px;}
+.session-card .sc-badge{width:60px;font-size:.7rem;font-weight:700;flex-shrink:0;}
+.session-dur{font-size:.72rem;color:var(--muted);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);}
+
+/* Mini chart in drawer */
+.drawer-chart-wrap{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:14px;}
+
+/* Empty state */
+.empty{padding:40px 20px;text-align:center;color:var(--muted);}
+.empty i{font-size:2rem;margin-bottom:10px;display:block;}
+
+/* Toast */
+#toast{position:fixed;bottom:24px;right:24px;z-index:999;background:var(--surface2);border:1px solid var(--border);padding:12px 20px;border-radius:10px;font-size:.85rem;transform:translateY(80px);opacity:0;transition:all .3s;max-width:320px;pointer-events:none;}
+#toast.show{transform:translateY(0);opacity:1;}
+#toast.success{border-color:var(--green);}
+#toast.error  {border-color:var(--red);}
+
+html::-webkit-scrollbar{width:6px;}
+html::-webkit-scrollbar-track{background:var(--bg);}
+html::-webkit-scrollbar-thumb{background:var(--border);border-radius:10px;}
+</style>
+</head>
+<body>
+
+<!-- ════ TOP BAR ════════════════════════════════════════════════════════ -->
+<div class="topbar">
+  <div class="topbar-left">
+    <div class="logo"><i class="fa fa-server"></i>Server Monitor</div>
+    <div class="server-badge">Server: <span id="srv-name">—</span></div>
+    <div class="server-badge">OS: <span id="srv-os">—</span></div>
+  </div>
+  <div class="topbar-right">
+    <div class="status-pill">
+      <div class="dot" id="dot"></div>
+      <span id="status-text">Connecting…</span>
+    </div>
+    <div class="refresh-timer" id="countdown">—</div>
+    <button class="btn btn-secondary" onclick="refreshNow()"><i class="fa fa-rotate-right"></i> Refresh</button>
+    <button class="btn btn-success"   onclick="exportExcel()"><i class="fa fa-file-excel"></i> Export Excel</button>
+  </div>
+</div>
+
+<!-- ════ MAIN ════════════════════════════════════════════════════════════ -->
+<div class="main">
+
+  <!-- Stat cards -->
+  <div class="cards">
+    <div class="card">
+      <div class="card-icon blue"><i class="fa fa-users"></i></div>
+      <div class="card-info">
+        <div class="card-label">Active Users</div>
+        <div class="card-value" id="c-active">—</div>
+        <div class="card-sub"  id="c-active-sub">sessions online</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-icon green"><i class="fa fa-clock"></i></div>
+      <div class="card-info">
+        <div class="card-label">Server Uptime</div>
+        <div class="card-value" id="c-uptime">—</div>
+        <div class="card-sub"  id="c-boot">since boot</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-icon orange"><i class="fa fa-microchip"></i></div>
+      <div class="card-info">
+        <div class="card-label">CPU Usage</div>
+        <div class="card-value" id="c-cpu">—</div>
+        <div class="card-sub"  id="c-cpu-name" style="overflow:hidden;text-overflow:ellipsis;max-width:160px"></div>
+        <div class="bar-wrap"><div class="bar-fill" id="cpu-bar" style="background:var(--yellow)"></div></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-icon purple"><i class="fa fa-memory"></i></div>
+      <div class="card-info">
+        <div class="card-label">Memory</div>
+        <div class="card-value" id="c-mem">—</div>
+        <div class="card-sub"  id="c-mem-sub"></div>
+        <div class="bar-wrap"><div class="bar-fill" id="mem-bar" style="background:var(--accent2)"></div></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-icon blue"><i class="fa fa-calendar-check"></i></div>
+      <div class="card-info">
+        <div class="card-label">Logins Today</div>
+        <div class="card-value" id="c-logins">—</div>
+        <div class="card-sub">unique events</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-icon red"><i class="fa fa-network-wired"></i></div>
+      <div class="card-info">
+        <div class="card-label">IP Address</div>
+        <div class="card-value" style="font-size:1rem;padding-top:4px" id="c-ip">—</div>
+        <div class="card-sub" id="c-domain">—</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active sessions + Disk usage -->
+  <div class="sections">
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><i class="fa fa-circle-dot"></i> Active Sessions <span class="badge green" id="active-count">0</span></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>User</th><th>Session</th><th>ID</th><th>State</th><th>Idle</th><th>Logon Time</th></tr></thead>
+          <tbody id="sessions-body"><tr><td colspan="6" class="empty"><i class="fa fa-spinner fa-spin"></i> Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><i class="fa fa-hard-drive"></i> Disk Usage</div>
+      </div>
+      <div style="padding:20px" id="disk-section">
+        <div class="empty"><i class="fa fa-spinner fa-spin"></i> Loading…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Charts -->
+  <div class="charts">
+    <div class="chart-panel">
+      <div class="chart-title"><i class="fa fa-chart-bar"></i> Hourly Logins — Last 24 h</div>
+      <canvas id="chart-hourly"></canvas>
+    </div>
+    <div class="chart-panel">
+      <div class="chart-title"><i class="fa fa-chart-pie"></i> Sessions per User <small style="color:var(--muted);font-weight:400;font-size:.75rem">(click segment to open profile)</small></div>
+      <canvas id="chart-users"></canvas>
+    </div>
+  </div>
+
+  <!-- Login History -->
+  <div class="panel panel-full">
+    <div class="panel-header">
+      <div class="panel-title"><i class="fa fa-list-check"></i> Login History <span class="badge" id="history-count">0</span></div>
+      <div class="filter-bar">
+        <input class="search-box" type="text" id="search" placeholder="Search user, IP, type…" oninput="filterHistory()">
+        <button class="filter-btn active" onclick="setFilter('all',this)">All</button>
+        <button class="filter-btn" onclick="setFilter('Login',this)">Logins</button>
+        <button class="filter-btn" onclick="setFilter('Logout',this)">Logouts</button>
+      </div>
+    </div>
+    <div class="table-wrap" style="max-height:420px">
+      <table>
+        <thead><tr><th>Event</th><th>User</th><th>Timestamp</th><th>Logon Type</th><th>IP Address</th><th>Domain</th><th>Computer</th></tr></thead>
+        <tbody id="history-body"><tr><td colspan="7" class="empty"><i class="fa fa-spinner fa-spin"></i> Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+</div><!-- /main -->
+
+<!-- ════ USER PROFILE DRAWER ════════════════════════════════════════════ -->
+<div class="drawer-overlay" id="overlay" onclick="closeDrawer()"></div>
+
+<div class="drawer" id="drawer">
+  <!-- Head -->
+  <div class="drawer-head">
+    <div class="drawer-avatar" id="dp-avatar">?</div>
+    <div class="drawer-user-info">
+      <div class="drawer-username" id="dp-username">—</div>
+      <div class="drawer-meta"    id="dp-meta">—</div>
+    </div>
+    <button class="drawer-close" onclick="closeDrawer()" title="Close (Esc)"><i class="fa fa-xmark"></i></button>
+  </div>
+
+  <!-- Body -->
+  <div class="drawer-body" id="drawer-body">
+    <div class="empty"><i class="fa fa-spinner fa-spin"></i> Loading profile…</div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+// ── Config ───────────────────────────────────────────────────────────────────
+const API      = '';  // empty = same origin, reads /data.json from IIS
+const INTERVAL = 30;
+
+// ── State ────────────────────────────────────────────────────────────────────
+let data = null;
+let historyFilter = 'all';
+let countdown = INTERVAL;
+let charts = {};
+let profileChart = null;
+let openProfile = null;   // username currently shown in drawer
+
+// ── Init ─────────────────────────────────────────────────────────────────────
+window.addEventListener('DOMContentLoaded', () => {
+  fetchData();
+  setInterval(tick, 1000);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+});
+
+function tick() {
+  countdown--;
+  document.getElementById('countdown').textContent = `Next: ${countdown}s`;
+  if (countdown <= 0) { countdown = INTERVAL; fetchData(); }
+}
+
+// ── Fetch ────────────────────────────────────────────────────────────────────
+async function fetchData() {
+  setStatus('connecting');
+  try {
+    const res = await fetch(`/data.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+    render(data);
+    setStatus('live');
+    countdown = INTERVAL;
+    // Refresh drawer if open
+    if (openProfile) renderProfile(openProfile);
+  } catch(e) {
+    setStatus('stale');
+    document.getElementById('status-text').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function refreshNow() {
+  setStatus('connecting');
+  try {
+    const res = await fetch(`/data.json?t=${Date.now()}`, { cache: 'no-store' });
+    data = await res.json();
+    render(data);
+    setStatus('live');
+    countdown = INTERVAL;
+    if (openProfile) renderProfile(openProfile);
+    toast('Data refreshed', 'success');
+  } catch(e) {
+    setStatus('stale');
+    toast('Refresh failed: ' + e.message, 'error');
+  }
+}
+
+async function exportExcel() {
+  toast('Excel is exported automatically every hour to C:\\ServerMonitor\\Data\\');
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+function setStatus(s) {
+  const dot = document.getElementById('dot');
+  const txt = document.getElementById('status-text');
+  if (s === 'live')  { dot.className = 'dot';       txt.textContent = 'Live'; }
+  else if (s === 'stale') { dot.className = 'dot stale'; txt.textContent = 'Disconnected'; }
+  else               { dot.className = 'dot stale'; txt.textContent = 'Connecting…'; }
+}
+
+// ── Render main ──────────────────────────────────────────────────────────────
+function render(d) {
+  const m = d.ServerMetrics  || {};
+  const i = d.ServerInfo     || {};
+  const s = d.ActiveSessions || [];
+  const h = d.LoginHistory   || [];
+
+  document.getElementById('srv-name').textContent = i.ComputerName || '—';
+  document.getElementById('srv-os').textContent   = (i.OSVersion||'').replace('Microsoft Windows ','');
+  document.getElementById('c-active').textContent     = s.length;
+  document.getElementById('c-active-sub').textContent = s.length === 1 ? 'session online' : 'sessions online';
+  document.getElementById('c-uptime').textContent     = m.UptimeString || '—';
+  document.getElementById('c-boot').textContent       = m.BootTime ? 'since ' + m.BootTime : 'since boot';
+  document.getElementById('c-cpu').textContent        = m.CpuUsage != null ? m.CpuUsage + '%' : '—';
+  document.getElementById('c-cpu-name').textContent   = (m.CpuName||'').split('@')[0].trim();
+  document.getElementById('c-mem').textContent        = m.MemoryPercent != null ? m.MemoryPercent + '%' : '—';
+  document.getElementById('c-mem-sub').textContent    = m.MemoryUsedGB != null ? `${m.MemoryUsedGB} / ${m.MemoryTotalGB} GB` : '';
+  document.getElementById('c-ip').textContent         = (m.IpAddresses||[]).join(', ') || '—';
+  document.getElementById('c-domain').textContent     = i.Domain || '—';
+
+  const today = new Date().toISOString().slice(0,10);
+  document.getElementById('c-logins').textContent =
+    h.filter(e => e.EventType === 'Login' && (e.Timestamp||'').startsWith(today)).length;
+
+  setBar('cpu-bar', m.CpuUsage,     'var(--yellow)',  'var(--red)');
+  setBar('mem-bar', m.MemoryPercent,'var(--accent2)', 'var(--red)');
+
+  renderSessions(s);
+  renderDisks(m.Disks || []);
+  renderHistory(h);
+  renderCharts(h, s);
+}
+
+function setBar(id, pct, normal, high) {
+  const el = document.getElementById(id);
+  el.style.width = (pct||0) + '%';
+  el.style.background = (pct||0) > 80 ? high : normal;
+}
+
+// ── Sessions table ────────────────────────────────────────────────────────────
+function renderSessions(sessions) {
+  const tbody = document.getElementById('sessions-body');
+  document.getElementById('active-count').textContent = sessions.length;
+  if (!sessions.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty"><i class="fa fa-user-slash"></i><br>No active sessions</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = sessions.map(s => {
+    const stateClass = s.State?.toLowerCase() === 'active' ? 'active' : (s.State?.toLowerCase() === 'disc' ? 'disc' : 'idle');
+    return `<tr>
+      <td><div class="user-cell">
+        <div class="avatar" style="background:${hashColor(s.Username)}">${initials(s.Username)}</div>
+        <span class="user-link" onclick="openUserProfile('${escJs(s.Username)}')">${esc(s.Username)}</span>
+      </div></td>
+      <td>${esc(s.SessionName)}</td>
+      <td>${esc(s.SessionId)}</td>
+      <td><span class="pill ${stateClass}"><i class="fa fa-circle" style="font-size:.5rem"></i>${esc(s.State)}</span></td>
+      <td>${esc(s.IdleTime)}</td>
+      <td>${esc(s.LogonTime)}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ── Disk section ──────────────────────────────────────────────────────────────
+function renderDisks(disks) {
+  const el = document.getElementById('disk-section');
+  if (!disks.length) { el.innerHTML = `<div class="empty"><i class="fa fa-hard-drive"></i><br>No disk data</div>`; return; }
+  el.innerHTML = disks.map(d => {
+    const color = d.Percent > 90 ? 'var(--red)' : d.Percent > 70 ? 'var(--yellow)' : 'var(--accent)';
+    return `<div class="disk-row">
+      <div class="disk-label">${esc(d.Drive)}</div>
+      <div class="disk-bar-wrap"><div class="disk-bar" style="width:${d.Percent}%;background:${color}"></div></div>
+      <div class="disk-info">${d.UsedGB} / ${d.TotalGB} GB (${d.Percent}%)</div>
+    </div>`;
+  }).join('');
+}
+
+// ── History table ─────────────────────────────────────────────────────────────
+function renderHistory(history) {
+  const search = (document.getElementById('search').value||'').toLowerCase();
+  let rows = history;
+  if (historyFilter !== 'all') rows = rows.filter(r => r.EventType === historyFilter);
+  if (search) rows = rows.filter(r => Object.values(r).some(v => String(v||'').toLowerCase().includes(search)));
+
+  document.getElementById('history-count').textContent = rows.length;
+  const tbody = document.getElementById('history-body');
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty"><i class="fa fa-magnifying-glass"></i><br>No records found</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.slice(0,500).map(r => {
+    const ec   = r.EventType === 'Login' ? 'login' : 'logout';
+    const icon = r.EventType === 'Login' ? 'fa-right-to-bracket' : 'fa-right-from-bracket';
+    const lt   = r.LogonType === 'RemoteInteractive' ? 'remote' : 'interactive';
+    return `<tr>
+      <td><span class="pill ${ec}"><i class="fa ${icon}"></i>${esc(r.EventType)}</span></td>
+      <td><div class="user-cell">
+        <div class="avatar" style="background:${hashColor(r.Username)}">${initials(r.Username)}</div>
+        <span class="user-link" onclick="openUserProfile('${escJs(r.Username)}')">${esc(r.Username)}</span>
+      </div></td>
+      <td>${esc(r.Timestamp)}</td>
+      <td><span class="pill ${lt}">${esc(r.LogonType||'—')}</span></td>
+      <td>${esc(r.IpAddress||'—')}</td>
+      <td>${esc(r.Domain||'—')}</td>
+      <td>${esc(r.Computer||'—')}</td>
+    </tr>`;
+  }).join('');
+}
+
+function filterHistory() { if (data) renderHistory(data.LoginHistory || []); }
+function setFilter(f, btn) {
+  historyFilter = f;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  filterHistory();
+}
+
+// ── Charts ────────────────────────────────────────────────────────────────────
+function renderCharts(history, sessions) {
+  const hourCounts = new Array(24).fill(0);
+  const now = new Date();
+  history.filter(e => e.EventType === 'Login').forEach(e => {
+    const t = new Date(e.Timestamp);
+    if ((now - t) / 3600000 <= 24) hourCounts[t.getHours()]++;
+  });
+  const labels = Array.from({length:24}, (_,i) => `${String(i).padStart(2,'0')}:00`);
+
+  if (charts.hourly) { charts.hourly.data.datasets[0].data = hourCounts; charts.hourly.update(); }
+  else {
+    charts.hourly = new Chart(document.getElementById('chart-hourly'), {
+      type: 'bar',
+      data: { labels, datasets:[{ label:'Logins', data:hourCounts, backgroundColor:'rgba(79,142,247,0.6)', borderColor:'#4f8ef7', borderWidth:1, borderRadius:4 }] },
+      options: { responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}},
+        scales:{ x:{ticks:{color:'#64748b',maxTicksLimit:8},grid:{color:'#2e3347'}}, y:{ticks:{color:'#64748b',stepSize:1},grid:{color:'#2e3347'}} } }
+    });
+  }
+
+  const userMap = {};
+  history.filter(e => e.EventType === 'Login').forEach(e => { userMap[e.Username] = (userMap[e.Username]||0) + 1; });
+  const sorted = Object.entries(userMap).sort((a,b)=>b[1]-a[1]).slice(0,10);
+  const palette = ['#4f8ef7','#7c3aed','#22c55e','#f59e0b','#ef4444','#06b6d4','#ec4899','#84cc16','#f97316','#a78bfa'];
+
+  if (charts.users) {
+    charts.users.data.labels = sorted.map(x=>x[0]);
+    charts.users.data.datasets[0].data = sorted.map(x=>x[1]);
+    charts.users.update();
+  } else {
+    charts.users = new Chart(document.getElementById('chart-users'), {
+      type: 'doughnut',
+      data: { labels:sorted.map(x=>x[0]), datasets:[{ data:sorted.map(x=>x[1]), backgroundColor:palette, borderWidth:2, borderColor:'#1a1d27' }] },
+      options: { responsive:true, maintainAspectRatio:false,
+        plugins:{ legend:{ position:'right', labels:{ color:'#e2e8f0', font:{size:11}, boxWidth:12 } } },
+        onClick(evt, els) {
+          if (!els.length) return;
+          const uname = charts.users.data.labels[els[0].index];
+          openUserProfile(uname);
+        }
+      }
+    });
+  }
+}
+
+// ════════════════════════════════════════════════
+//  USER PROFILE DRAWER
+// ════════════════════════════════════════════════
+function openUserProfile(username) {
+  openProfile = username;
+  document.getElementById('overlay').classList.add('open');
+  document.getElementById('drawer').classList.add('open');
+  document.getElementById('dp-avatar').textContent = initials(username);
+  document.getElementById('dp-avatar').style.background = hashColor(username);
+  document.getElementById('dp-username').textContent = username;
+  document.getElementById('dp-meta').textContent = 'Loading…';
+  document.getElementById('drawer-body').innerHTML = `<div class="empty"><i class="fa fa-spinner fa-spin"></i> Building profile…</div>`;
+  if (data) renderProfile(username);
+}
+
+function closeDrawer() {
+  openProfile = null;
+  document.getElementById('overlay').classList.remove('open');
+  document.getElementById('drawer').classList.remove('open');
+  if (profileChart) { profileChart.destroy(); profileChart = null; }
+}
+
+function renderProfile(username) {
+  const history  = (data.LoginHistory   || []).filter(e => e.Username === username);
+  const sessions = (data.ActiveSessions || []).filter(s => s.Username === username);
+
+  if (!history.length && !sessions.length) {
+    document.getElementById('dp-meta').textContent = 'No data available';
+    document.getElementById('drawer-body').innerHTML = `<div class="empty"><i class="fa fa-ghost"></i><br>No history found for this user.</div>`;
+    return;
+  }
+
+  const logins  = history.filter(e => e.EventType === 'Login');
+  const logouts = history.filter(e => e.EventType === 'Logout');
+  const ips     = [...new Set(logins.map(e=>e.IpAddress).filter(Boolean))];
+  const domain  = (history[0]||{}).Domain || '—';
+  const times   = history.map(e => new Date(e.Timestamp)).filter(d=>!isNaN(d)).sort((a,b)=>a-b);
+  const firstSeen = times.length ? times[0].toLocaleString()  : '—';
+  const lastSeen  = times.length ? times[times.length-1].toLocaleString() : '—';
+
+  // Active right now?
+  const isOnline = sessions.length > 0;
+  document.getElementById('dp-meta').textContent =
+    `${domain}  •  First: ${firstSeen}  •  Last: ${lastSeen}${isOnline ? '  •  🟢 Online now' : ''}`;
+
+  // Days active (unique dates with login)
+  const activeDays = new Set(logins.map(e=>(e.Timestamp||'').slice(0,10))).size;
+
+  // Session pairs (match each login with next logout by timestamp)
+  const pairs = buildSessionPairs(logins, logouts);
+
+  // Daily login counts for last 30 days
+  const dailyCounts = buildDailyLogins(logins, 30);
+
+  // ── Build HTML ───────────────────────────────────────────────────────────
+  let html = '';
+
+  // Quick stats
+  html += `<div class="profile-stats">
+    <div class="pstat"><div class="pstat-val" style="color:var(--green)">${logins.length}</div><div class="pstat-lbl">Logins</div></div>
+    <div class="pstat"><div class="pstat-val" style="color:var(--red)">${logouts.length}</div><div class="pstat-lbl">Logouts</div></div>
+    <div class="pstat"><div class="pstat-val" style="color:var(--accent)">${ips.length}</div><div class="pstat-lbl">Unique IPs</div></div>
+    <div class="pstat"><div class="pstat-val" style="color:var(--yellow)">${activeDays}</div><div class="pstat-lbl">Days Active</div></div>
+    <div class="pstat"><div class="pstat-val" style="color:var(--accent2)">${sessions.length}</div><div class="pstat-lbl">Live Sessions</div></div>
+    <div class="pstat"><div class="pstat-val" style="color:var(--text)">${pairs.length}</div><div class="pstat-lbl">Sessions Logged</div></div>
+  </div>`;
+
+  // Active sessions now
+  if (sessions.length) {
+    html += `<div class="section-label"><i class="fa fa-circle-dot" style="color:var(--green)"></i> Currently Online</div>`;
+    sessions.forEach(s => {
+      const stCls = s.State?.toLowerCase() === 'active' ? 'active' : 'idle';
+      html += `<div class="session-card">
+        <div class="session-card-row">
+          <span class="pill ${stCls} sc-badge">${esc(s.State)}</span>
+          <span style="color:var(--muted)">Session:</span> <strong>${esc(s.SessionName)}</strong>
+          &nbsp;&nbsp;<span style="color:var(--muted)">ID:</span> <strong>${esc(s.SessionId)}</strong>
+        </div>
+        <div class="session-card-row">
+          <span style="color:var(--muted);width:60px">Logon:</span> ${esc(s.LogonTime)}
+          &nbsp;&nbsp;<span style="color:var(--muted)">Idle:</span> ${esc(s.IdleTime)}
+        </div>
+      </div>`;
+    });
+  }
+
+  // Daily activity chart
+  html += `<div class="section-label"><i class="fa fa-chart-line" style="color:var(--accent)"></i> Daily Logins — Last 30 Days</div>`;
+  html += `<div class="drawer-chart-wrap"><canvas id="profile-daily-chart" style="max-height:130px"></canvas></div>`;
+
+  // Session pairs
+  if (pairs.length) {
+    html += `<div class="section-label"><i class="fa fa-arrow-right-arrow-left" style="color:var(--accent2)"></i> Session History (${pairs.length})</div>`;
+    pairs.slice(0, 30).forEach(p => {
+      const dur = p.duration ? `Duration: ${p.duration}` : 'No paired logout recorded';
+      html += `<div class="session-card">
+        <div class="session-card-row">
+          <span class="pill login sc-badge"><i class="fa fa-right-to-bracket"></i> Login</span>
+          <span style="color:var(--text)">${esc(p.login)}</span>
+        </div>
+        ${p.logout ? `<div class="session-card-row">
+          <span class="pill logout sc-badge"><i class="fa fa-right-from-bracket"></i> Out</span>
+          <span style="color:var(--text)">${esc(p.logout)}</span>
+        </div>` : `<div class="session-card-row"><span style="color:var(--muted);font-size:.75rem">${dur}</span></div>`}
+        <div class="session-dur">
+          <i class="fa fa-clock" style="color:var(--accent)"></i> ${dur}
+          ${p.ip ? `&nbsp;&nbsp;<i class="fa fa-wifi" style="color:var(--muted)"></i> <code style="font-size:.73rem">${esc(p.ip)}</code>` : ''}
+          &nbsp;&nbsp;<span class="pill ${p.logonType === 'RemoteInteractive' ? 'remote' : 'interactive'}" style="font-size:.68rem;padding:1px 7px">${esc(p.logonType||'—')}</span>
+        </div>
+      </div>`;
+    });
+    if (pairs.length > 30) html += `<div style="text-align:center;color:var(--muted);font-size:.78rem;padding:8px">… and ${pairs.length - 30} more sessions</div>`;
+  }
+
+  // IP addresses
+  if (ips.length) {
+    html += `<div class="section-label"><i class="fa fa-location-dot" style="color:var(--yellow)"></i> IP Addresses Used</div>`;
+    html += `<div class="ip-tags">${ips.map(ip=>`<div class="ip-tag">${esc(ip)}</div>`).join('')}</div>`;
+  }
+
+  // Full event log
+  html += `<div class="section-label"><i class="fa fa-table-list" style="color:var(--muted)"></i> Full Event Log (${history.length} events)</div>`;
+  html += `<div class="table-wrap" style="max-height:260px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
+    <table>
+      <thead><tr><th>Event</th><th>Timestamp</th><th>Type</th><th>IP</th></tr></thead>
+      <tbody>${history.slice(0,200).map(r => {
+        const ec = r.EventType === 'Login' ? 'login' : 'logout';
+        const ic = r.EventType === 'Login' ? 'fa-right-to-bracket' : 'fa-right-from-bracket';
+        return `<tr>
+          <td><span class="pill ${ec}"><i class="fa ${ic}"></i>${esc(r.EventType)}</span></td>
+          <td>${esc(r.Timestamp)}</td>
+          <td><span class="pill ${r.LogonType==='RemoteInteractive'?'remote':'interactive'}" style="font-size:.7rem">${esc(r.LogonType||'—')}</span></td>
+          <td style="font-family:monospace;font-size:.77rem">${esc(r.IpAddress||'—')}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>
+  </div>`;
+
+  document.getElementById('drawer-body').innerHTML = html;
+
+  // Render daily chart after DOM update
+  requestAnimationFrame(() => {
+    const ctx = document.getElementById('profile-daily-chart');
+    if (!ctx) return;
+    if (profileChart) { profileChart.destroy(); profileChart = null; }
+    profileChart = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: dailyCounts.labels,
+        datasets: [{
+          label: 'Logins', data: dailyCounts.counts,
+          backgroundColor: hashColor(username) + '99',
+          borderColor: hashColor(username), borderWidth: 1, borderRadius: 3
+        }]
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { color:'#64748b', maxTicksLimit: 8, maxRotation: 0 }, grid: { color:'#2e3347' } },
+          y: { ticks: { color:'#64748b', stepSize: 1 }, grid: { color:'#2e3347' } }
+        }
+      }
+    });
+  });
+}
+
+// ── Build session pairs from login+logout events ──────────────────────────────
+function buildSessionPairs(logins, logouts) {
+  const pairs = [];
+  const usedLogouts = new Set();
+
+  const sortedLogins = [...logins].sort((a,b) => new Date(a.Timestamp) - new Date(b.Timestamp));
+  const sortedLogouts = [...logouts].sort((a,b) => new Date(a.Timestamp) - new Date(b.Timestamp));
+
+  sortedLogins.forEach((login, idx) => {
+    const loginTime = new Date(login.Timestamp);
+    // Find the closest logout AFTER this login
+    let matched = null;
+    for (let i = 0; i < sortedLogouts.length; i++) {
+      if (usedLogouts.has(i)) continue;
+      const t = new Date(sortedLogouts[i].Timestamp);
+      if (t > loginTime) { matched = i; break; }
+    }
+
+    let logout = null, duration = null;
+    if (matched !== null) {
+      usedLogouts.add(matched);
+      logout = sortedLogouts[matched].Timestamp;
+      const ms = new Date(logout) - loginTime;
+      duration = formatDuration(ms);
+    }
+
+    pairs.push({
+      login: login.Timestamp,
+      logout,
+      duration,
+      ip: login.IpAddress,
+      logonType: login.LogonType
+    });
+  });
+
+  return pairs.reverse(); // newest first
+}
+
+function formatDuration(ms) {
+  if (ms < 0) return '—';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
+// ── Build daily login counts ──────────────────────────────────────────────────
+function buildDailyLogins(logins, days) {
+  const counts = {};
+  const labels = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const key = d.toISOString().slice(0,10);
+    labels.push(key.slice(5)); // MM-DD
+    counts[key] = 0;
+  }
+  logins.forEach(e => {
+    const key = (e.Timestamp||'').slice(0,10);
+    if (counts[key] !== undefined) counts[key]++;
+  });
+  return { labels, counts: Object.values(counts) };
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function esc(s)   { if(s==null)return'—'; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function escJs(s) { return String(s||'').replace(/'/g,"\\'"); }
+function initials(s) { return (s||'?').slice(0,2).toUpperCase(); }
+
+function hashColor(str) {
+  const colors = ['#4f8ef7','#7c3aed','#22c55e','#f59e0b','#ef4444','#06b6d4','#ec4899','#f97316'];
+  let h = 0;
+  for (const c of (str||'')) h = (h*31 + c.charCodeAt(0)) & 0xffffffff;
+  return colors[Math.abs(h) % colors.length];
+}
+
+let toastTimer;
+function toast(msg, type='') {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.className = `show ${type}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className=''; }, 4000);
+}
+</script>
+</body>
+</html>

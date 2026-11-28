@@ -1,0 +1,7 @@
+bin\middleman.exe is not included (55 MB). It is the private-connection program: download cloudflared-windows-amd64.exe from https://github.com/cloudflare/cloudflared/releases and save it as bin\middleman.exe. A bin\cloudflared.exe left over from earlier versions is renamed to bin\middleman.exe by build.cmd the first time it runs.
+src\Shared\Secrets.cs is not included (private). Copy src\Shared\Secrets.cs.example to src\Shared\Secrets.cs and fill in the real values; the key must equal the Worker secret CLIENT_KEY. Keep the template named Secrets.cs.example: both programs compile every *.cs file in src\Shared, so a second file defining Secrets stops the build (error CS0101).
+mobile\android\ is not included. It is generated on your PC by mobile\setup-android.ps1 (needs Flutter and the Android SDK; see mobile\README.md).
+web\portal.html IS included: it is the admin window, already built from web\src. Node.js 18 or newer is needed only if you change something under web\src; build.cmd then rebuilds the page itself (or run: node web\build.mjs). Without Node.js, build.cmd uses the included web\portal.html.
+worker\worker.js IS included (the file to paste into the service); it already contains web\portal.html. After changing web\src or worker\src run: node web\build.mjs, then in worker: node build.mjs.
+
+release-push.txt   - the build upload key (service address + RELEASE_PUSH_KEY). Secret; never ship it.

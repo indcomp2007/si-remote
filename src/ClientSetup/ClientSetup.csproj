@@ -1,0 +1,87 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SIRemote</RootNamespace>
+    <!-- One project, three programs. build.cmd publishes it three times:  -p:AppMode=User  (UserSetup.exe),  -p:AppMode=Admin  (AdminSetup.exe)
+         and 2.8:  -p:AppMode=LocalAdmin  (LocalAdminSetup.exe, SI Remote Local Admin: the admin program for a client's own admins) -->
+    <AppMode Condition="'$(AppMode)' == ''">User</AppMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>DpiUnawareGdiScaled</ApplicationHighDpiMode>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- build.cmd sets the real version (1.<revision>) with -p:Version=… on every build -->
+    <Version>1.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Company>Solution Infotech</Company>
+    <Product>SI Remote</Product>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(AppMode)' == 'Admin'">
+    <AssemblyName>AdminSetup</AssemblyName>
+    <AssemblyTitle>SI Remote Admin</AssemblyTitle>
+    <Description>SI Remote Admin</Description>
+    <ApplicationIcon>Assets\admin.ico</ApplicationIcon>
+    <DefineConstants>$(DefineConstants);APP_ADMIN</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(AppMode)' == 'LocalAdmin'">
+    <AssemblyName>LocalAdminSetup</AssemblyName>
+    <AssemblyTitle>SI Remote Local Admin</AssemblyTitle>
+    <Description>SI Remote Local Admin</Description>
+    <ApplicationIcon>Assets\localadmin.ico</ApplicationIcon>
+    <DefineConstants>$(DefineConstants);APP_ADMIN;APP_LOCALADMIN</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(AppMode)' != 'Admin' And '$(AppMode)' != 'LocalAdmin'">
+    <AssemblyName>UserSetup</AssemblyName>
+    <AssemblyTitle>SI Remote</AssemblyTitle>
+    <Description>SI Remote</Description>
+    <ApplicationIcon>Assets\user.ico</ApplicationIcon>
+    <DefineConstants>$(DefineConstants);APP_USER</DefineConstants>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- the two publishes use their own obj folders (obj\user, obj\admin); neither may pick up the other's generated files -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <!-- the template for the private Secrets.cs is Secrets.cs.example; a second Secrets class would stop the build -->
+    <Compile Remove="..\Shared\*.example.cs" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
+    <!-- keeps the Admin option's sign-in encrypted for the current Windows user -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <!-- 2.6 (DEVICE): reads the registered antivirus from the Windows Security Center (WMI root\SecurityCenter2) for the inventory -->
+    <PackageReference Include="System.Management" Version="8.0.0" />
+    <!-- shows the Admin window (the web page) inside this program, so no web address is ever visible -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.*" />
+  </ItemGroup>
+
+  <!-- the icons are also inside the program (the exe icon itself comes from ApplicationIcon) -->
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\user.ico" LogicalName="user.ico" />
+    <EmbeddedResource Include="Assets\admin.ico" LogicalName="admin.ico" />
+    <EmbeddedResource Include="Assets\localadmin.ico" LogicalName="localadmin.ico" />
+    <!-- 2.4: the company logo shown in the bands and the admin window; SignInHost also serves this one resource as /logo.png (the SDK refuses the same file embedded twice) -->
+    <EmbeddedResource Include="..\Shared\Assets\solution-infotech.png" LogicalName="solution-infotech.png" />
+    <EmbeddedResource Include="..\Shared\webfilter-adult.txt" LogicalName="webfilter-adult.txt" />
+    <!-- 2.3: the sign-in and status screens of the remote desktop window (served from the program itself, never from the network) -->
+    <EmbeddedResource Include="Web\signin.html" LogicalName="Web.signin.html" />
+    <EmbeddedResource Include="Web\signin.css" LogicalName="Web.signin.css" />
+    <EmbeddedResource Include="Web\signin.js" LogicalName="Web.signin.js" />
+  </ItemGroup>
+
+  <!-- only the User program installs the private-connection program; AdminSetup.exe does not need its 55 MB -->
+  <ItemGroup Condition="'$(AppMode)' != 'Admin' And '$(AppMode)' != 'LocalAdmin' And Exists('..\..\bin\middleman.exe')">
+    <EmbeddedResource Include="..\..\bin\middleman.exe" LogicalName="middleman.exe" />
+  </ItemGroup>
+
+</Project>

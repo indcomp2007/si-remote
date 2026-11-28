@@ -1,0 +1,43 @@
+# SI Remote cloud service — bindings and variables, as they must be set on the Worker (siremote.solutioninfotech.in; provision.shavi.in kept for older installs).
+# The service is deployed by pasting worker/worker.js into the Worker editor; this file documents the settings for that
+# (and works as-is with `wrangler deploy` from the worker/ folder, after filling in the ids). Secrets are never written here:
+# CF_API_TOKEN and CLIENT_KEY go in as secrets (Settings › Variables and Secrets, or `wrangler secret put`).
+name = "siremote"
+main = "worker.js"
+compatibility_date = "2024-09-23"
+
+[vars]
+ZONE_NAME = "shavi.in"
+BASE_URL = "https://siremote.solutioninfotech.in"
+ALSO_URLS = "https://provision.shavi.in"
+MAIL_FROM = "siremote@shavi.in"
+# ACCOUNT_ID = "…"      # the account's id
+# ZONE_ID = "…"         # the zone id of shavi.in
+# ACCESS_TEAM = "…"     # the Zero Trust team name (<team>.cloudflareaccess.com)
+# ACCESS_AUD = "…"      # the Audience tag of the Access app that covers /approve and /console
+# MONITOR_SESSION = "720h"   # optional
+# POLL_IDLE_SECONDS = "20"   # optional (1.5)
+# PC_IDLE_SECONDS = "300"    # optional (1.6)
+
+# KV: setup requests, rate limits, short-lived gates
+[[kv_namespaces]]
+binding = "REQS"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# D1: servers, admins, PCs, audit log, releases (tables are created automatically)
+[[d1_databases]]
+binding = "DB"
+database_name = "siremote"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Send Email: alerts, approvals, client keys (recipients must be verified in Email Routing › Destination addresses)
+[[send_email]]
+name = "MAILER"
+
+# 2.4: R2 bucket with the uploaded program versions (releases/<kind>/<version>.exe). Create the bucket once:
+#   R2 › Create bucket › name "siremote-files" (any location; no public access, no custom domain — the Worker serves the files
+#   only to PCs and servers that prove who they are). Then Worker › Settings › Bindings › Add › R2 bucket: variable name FILES.
+# Without this binding the service runs as before: the "Program versions" page says the store is missing and no update is offered.
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "siremote-files"
