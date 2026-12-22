@@ -10,7 +10,7 @@ internal sealed record RelayRequest(string Id, string Method, string Path, strin
 
 /// <summary>The SI Remote service's answer to a poll: when to ask again (seconds) and any waiting requests.</summary>
 /// <summary>2.7: Report = the service asks for a report soon (a super-admin pressed "Update now"; the heartbeat answer carries it).</summary>
-internal sealed record PollResult(int Next, List<RelayRequest>? Reqs, bool Report = false);
+internal sealed record PollResult(int Next, List<RelayRequest>? Reqs, bool Report = false, long AttRev = 0, string? AttEpoch = null);   // 4.13: the newest change of the shared attacker list
 
 /// <summary>The SI Remote service's answer about the direct link. Devices is null when the answer did not carry the list.</summary>
 internal sealed record DirectAnswer(string Mode, int Port, string Host, List<string>? Devices, long Revision, List<DeviceInfoRow>? Info = null);
@@ -32,6 +32,8 @@ internal sealed class Agent
     public DateTime LastReport { get; private set; }
     /// <summary>2.3: the blocked addresses of the other servers of the account, from the last accepted report ("shared"); null when the service did not send the list.</summary>
     public List<BadIps.SharedBlock>? Shared { get; private set; }
+    /// <summary>4.10: the account's common list of addresses allowed abroad ("foreignAllow" of the last accepted report, the servers' own addresses included); null when the service did not send it (older than 4.10).</summary>
+    public List<string>? ForeignAllowList { get; private set; }
     /// <summary>2.4: the newer ServerSetup the service offers (update.server of the last accepted report), or null when it offers none. UpdateAgent fetches and installs it.</summary>
     public ServerUpdateOffer? Update { get; private set; }
     /// <summary>2.4: the server update window "HH:MM-HH:MM" (local time) from the last accepted report; the default until the service sends one.</summary>
@@ -113,16 +115,51 @@ internal sealed class Agent
                 }
             }
             Shared = shared;
+            // 4.10: foreignAllow:["1.2.3.4","5.6.0.0/16",…] — the account's common list (an older service sends nothing: then nothing changes)
+            List<string>? foreign = null;
+            if (doc.RootElement.TryGetProperty("foreignAllow", out var fa) && fa.ValueKind == JsonValueKind.Array)
+            {
+                foreign = new List<string>();
+                foreach (var item in fa.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 and <= 18 } t) foreign.Add(t);
+                    if (foreign.Count >= 1000) break;
+                }
+            }
+            ForeignAllowList = foreign;
             // 2.4: update:{ server:{ version, size, sha256 }, window } — absent when nothing newer is current (an older service sends nothing)
             Update = ServerUpdateOffer.Parse(doc.RootElement);
             UpdateWindow = ServerUpdateOffer.WindowOf(doc.RootElement) ?? UpdateWindow;
             if (Update is not null && ServerUpdateOffer.InstallNowOf(doc.RootElement)) { installNow = true; Log.Write($"the service asks to install {Update.Version} now"); }   // 2.7
+            SharedBlocks.Apply(doc.RootElement);   // 4.13: attackers blocked on the other servers of the account (own list and firewall rule)
             MeshHelp.Apply(doc.RootElement);   // 4.7: installs the Remote help agent in the background when the answer offers it
             AppsRev = doc.RootElement.TryGetProperty("appsRev", out var ar) && ar.ValueKind == JsonValueKind.Number && ar.TryGetInt64(out var arv) ? arv : -1;   // 2.6 RAPP
             LastReport = DateTime.Now;
             return true;
         }
         catch (Exception e) { Log.Write($"report failed: {e.Message}"); return false; }
+    }
+
+    /// <summary>
+    /// 4.13: sends this server's new attacker blocks (and unblocks "on all servers") at once and applies the delta of the account-wide list from the answer.
+    /// Null = the service has no such route (older than 4.13) or cannot be reached; true/false = accepted or refused.
+    /// </summary>
+    public async Task<bool?> AttackersAsync(object payload, CancellationToken ct)
+    {
+        if (!CanTalk) return null;
+        try
+        {
+            using var msg = Signed("/api/agent/attackers");
+            msg.Content = JsonContent.Create(payload);
+            using var r = await http.SendAsync(msg, ct);
+            if ((int)r.StatusCode == 404) return null;
+            if (!r.IsSuccessStatusCode) { Log.Write($"shared blocks refused ({(int)r.StatusCode})"); return false; }
+            using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync(ct));
+            SharedBlocks.Apply(doc.RootElement);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception e) { Log.Write($"shared blocks failed: {e.Message}"); return null; }
     }
 
     /// <summary>Asks the SI Remote service whether an admin is waiting for dashboard data. Null when it cannot be reached.</summary>

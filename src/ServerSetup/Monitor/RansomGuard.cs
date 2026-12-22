@@ -35,6 +35,8 @@ internal sealed class RansomSettings
     public RansomMark? Last { get; set; }
     public string Since { get; set; } = "";
     public List<RansomEvent> Events { get; set; } = new();
+    /// <summary>4.13: settings revision; below 413 the shield is switched on once (owner, 13 Dec 2026: "on by default"). An admin can switch it off afterwards.</summary>
+    public int Rev { get; set; }
 }
 
 internal sealed class CanaryRecord
@@ -91,6 +93,24 @@ internal sealed class RansomGuard : IBackground
         "trustedinstaller", "tiworker", "system", "idle", "registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "dwm", "fontdrvhost",
         "sihost", "taskhostw", "ctfmon", "conhost", "runtimebroker", "wmiprvse", "spoolsv", "middleman", "serversetup",
     };
+
+    /// <summary>4.16: backup and antivirus programs: never stopped or blamed for a changed decoy file (they read, copy and clean folders as their job).
+    /// The mass-of-changed-files trigger is unchanged. Matched on the start of the program name.</summary>
+    static readonly string[] DecoySafePrefixes =
+    {
+        "idrive", "id_", "veeam", "acronis", "trueimage", "macrium", "reflect", "cobian", "backblaze", "bzbui", "carbonite", "crashplan", "code42", "duplicati",
+        "arcserve", "nakivo", "synology", "activebackup", "backup", "wbengine", "sdclt", "vssvc", "onedrive", "dropbox", "googledrive", "googledrivefs",
+        "avp", "kav", "ksde", "ekrn", "egui", "bdagent", "bdservicehost", "vsserv", "avastsvc", "avgsvc", "mbam", "mcshield", "ccsvchost", "sophos", "savservice",
+        "quickheal", "scanner", "qhsafe", "qhactive", "k7", "nortonsecurity", "ns", "sentinel", "csfalcon", "cyserver", "tmbmsrv", "ntrtscan", "cleanmgr",
+    };
+
+    static bool DecoySafe(string name)
+    {
+        var n = name.ToLowerInvariant();
+        foreach (var p in DecoySafePrefixes)
+            if (n == p || n == p + ".exe" || (p.Length >= 4 && n.StartsWith(p, StringComparison.Ordinal))) return true;
+        return false;
+    }
 
     static readonly string[] SkipTop =
     {
@@ -191,6 +211,26 @@ internal sealed class RansomGuard : IBackground
         this.ctx = ctx;
         settings = Clean(HardenStore.ReadJson<RansomSettings>("ransom.json") ?? new RansomSettings());
         Current = this;
+        // 4.13 (owner, 13 Dec 2026: "Ransomware attack protection must be enabled by default"): on for new servers, and switched on once on every server
+        // where it was off. The stored mode is kept (default "stop": the program writing the files in a non-administrator's session is stopped and that person
+        // signed out; services, administrators and Windows are never touched). An admin may switch it off afterwards; that choice is kept (Rev = 413).
+        if (settings.Rev < 413)
+        {
+            var turnedOn = !settings.On;
+            settings.Rev = 413;
+            if (turnedOn)
+            {
+                settings.On = true;
+                settings.Since = HardenStore.Now();
+                AddEventLocked("info", "The ransomware shield was switched on by the update to SI Remote 4.13 (on by default from now on).");
+            }
+            SaveLocked();
+            if (turnedOn)
+            {
+                Log.Write("ransomware shield: switched on by the 4.13 update (mode " + settings.Mode + ")");
+                try { ctx.Enforcer.Event("SI Remote", "Ransomware shield", "Switched on", "Switched on by the update to SI Remote 4.13 (on by default). Mode: " + settings.Mode + "."); } catch (Exception) { /* not ready yet */ }
+            }
+        }
         StateNow = !settings.On ? "off" : settings.Alarm is not null ? "alarm" : "watching";
     }
 
@@ -447,6 +487,43 @@ internal sealed class RansomGuard : IBackground
             var damaged = new List<CanaryRecord>();
             foreach (var key in touched)
                 if (canaries.TryGetValue(key, out var rec) && Damaged(rec)) damaged.Add(rec);
+            // 4.18 (HPSERVER-2, 21 Dec 2026: 39 decoys under one folder "vanished" when a person renamed or moved that folder): a decoy whose folder is
+            // gone left with its folder (renamed, moved or deleted by a person): no alarm, a new one is placed. A decoy deleted alone, the only one
+            // this time, is a note in Activity (someone with hidden files shown). An alarm stays for: a decoy changed in place, a decoy renamed to a new
+            // ending, two or more decoys deleted at once while their folders stay, and any decoy in the decoy folders SI Remote keeps for itself.
+            if (damaged.Count > 0)
+            {
+                var gone = new List<CanaryRecord>();
+                var lone = new List<CanaryRecord>();
+                var strong = new List<CanaryRecord>();
+                foreach (var rec in damaged)
+                {
+                    var dir = System.IO.Path.GetDirectoryName(rec.Path) ?? "";
+                    bool exists, dirThere;
+                    try { exists = File.Exists(rec.Path); dirThere = Directory.Exists(dir); } catch (Exception) { exists = true; dirThere = true; }
+                    if (exists || IsVault(dir) || RenamedOnward(rec.Path)) strong.Add(rec);
+                    else if (!dirThere) gone.Add(rec);
+                    else lone.Add(rec);
+                }
+                if (strong.Count == 0 && lone.Count >= 2) { strong.AddRange(lone); lone.Clear(); }
+                if (gone.Count > 0 || lone.Count > 0)
+                {
+                    foreach (var rec in gone.Concat(lone)) canaries.TryRemove(rec.Path, out _);
+                    canaryCount = canaries.Count;
+                    SaveCanaries();
+                    resyncNow = true;   // new decoys are placed at the next set-up (within a minute)
+                    var folders = gone.Select(r => System.IO.Path.GetDirectoryName(r.Path) ?? "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    var note = (gone.Count > 0 ? $"{gone.Count} decoy {(gone.Count == 1 ? "file" : "files")} left with {(folders.Count == 1 ? "folder " + folders[0] : folders.Count + " folders, for example " + folders[0])}, which was renamed, moved or deleted (ordinary work); " : "")
+                        + (lone.Count > 0 ? $"decoy {lone[0].Path} was deleted on its own (for example by someone who shows hidden files); " : "")
+                        + "new decoys are placed. This is not an alarm.";
+                    Log.Write("ransomware shield: " + note);
+                    lock (gate) { AddEventLocked("info", note); SaveLocked(); }
+                }
+                damaged = strong;
+            }
+            // 4.16 (TSTALLY, 14 Dec 2026): the alarm names the decoy file and what happened to it, so it can be checked
+            if (damaged.Count > 0) canaryDetail = string.Join("; ", damaged.Take(3).Select(HowDamaged)) + (damaged.Count > 3 ? $"; and {damaged.Count - 3} more" : "");
+            if (damaged.Count > 0) Log.Write("ransomware shield: decoy file(s) " + canaryDetail);
             if (damaged.Count > 0 && RaiseAlarm("canary", 0, false))
             {
                 foreach (var rec in damaged)
@@ -651,6 +728,15 @@ internal sealed class RansomGuard : IBackground
     /// <summary>The folders to watch (path, with or without subfolders) and the folder trees for decoy files.</summary>
     List<(string Path, bool Recursive)> DesiredWatch(Snap s, out List<string> decoyTrees)
     {
+        var want = DesiredWatchCore(s, out decoyTrees);
+        // 4.18: the decoy folder in the root of every drive that holds a watched tree
+        var roots = decoyTrees.Select(t => System.IO.Path.GetPathRoot(t) ?? "").Where(r => r.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        foreach (var r in roots) if (Vault(r) is { } v) decoyTrees.Insert(0, v);
+        return want;
+    }
+
+    List<(string Path, bool Recursive)> DesiredWatchCore(Snap s, out List<string> decoyTrees)
+    {
         var want = new List<(string Path, bool Recursive)>();
         decoyTrees = new List<string>();
         if (s.Folders.Count > 0)
@@ -804,6 +890,39 @@ internal sealed class RansomGuard : IBackground
         catch (Exception e) { Log.Write($"ransomware shield: the list of decoy files could not be saved ({e.GetType().Name})"); }
     }
 
+    string canaryDetail = "";
+
+    /// <summary>4.18: the decoy file was renamed to a longer name (report.docx → report.docx.locked) in its own folder: what encryption does.</summary>
+    static bool RenamedOnward(string path)
+    {
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            return Directory.EnumerateFiles(dir, System.IO.Path.GetFileName(path) + ".*").Any();
+        }
+        catch (Exception) { return false; }
+    }
+
+    // ───────── 4.18: where decoys go ─────────
+    /// <summary>The folder SI Remote keeps in the root of each data drive for decoys only (sorted first, so programs that go through a drive meet it early).</summary>
+    public const string VaultName = "!SIRemote-do-not-touch";
+    const int VaultDecoys = 3, MaxDecoys = 150;
+
+    static bool IsVault(string dir) => System.IO.Path.GetFileName(dir.TrimEnd('\\')).Equals(VaultName, StringComparison.OrdinalIgnoreCase);
+
+    static string HowDamaged(CanaryRecord c)
+    {
+        try
+        {
+            var fi = new FileInfo(c.Path);
+            if (!fi.Exists) return c.Path + " deleted or renamed";
+            var at = fi.LastWriteTime.ToString("dd MMM HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+            return fi.Length != c.Size ? $"{c.Path} changed ({c.Size} → {fi.Length} bytes, written {at})" : $"{c.Path} content changed (written {at})";
+        }
+        catch (Exception) { return c.Path; }
+    }
+
     static bool Damaged(CanaryRecord c)
     {
         try
@@ -836,11 +955,35 @@ internal sealed class RansomGuard : IBackground
         }
     }
 
+    /// <summary>
+    /// 4.16 (TSTALLY, 14 Dec 2026: the IDrive backup emptied C:\ProgramData\IDrive\LOGTEMP and deleted two decoys, a false alarm): no decoy file in a
+    /// program's own data folder (ProgramData) or in any temporary, log, cache or dump folder, which programs empty by themselves. Those folders are
+    /// still watched for a mass of changed files.
+    /// </summary>
+    static bool NoDecoyHere(string folder)
+    {
+        try
+        {
+            var pd = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\') + "\\";
+            if ((folder.TrimEnd('\\') + "\\").StartsWith(pd, StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (var part in folder.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var n = part.ToLowerInvariant();
+                if (n is "temp" or "tmp" or "cache" or "caches" or "log" or "logs" or "logtemp" or "dump" or "dumps" or "dump_files" or "crashdumps") return true;
+                if (n.StartsWith("temp", StringComparison.Ordinal) || n.StartsWith("tmp", StringComparison.Ordinal) || n.EndsWith("temp", StringComparison.Ordinal) || n.EndsWith("cache", StringComparison.Ordinal) || n.EndsWith("logs", StringComparison.Ordinal)) return true;
+            }
+        }
+        catch (Exception) { /* keep the decoy */ }
+        return false;
+    }
+
     void PruneCanaries()
     {
         foreach (var c in canaries.Values.ToList())
         {
-            var inside = trees.Any(t => c.Path.StartsWith(t.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            var cdir = System.IO.Path.GetDirectoryName(c.Path) ?? "";
+            var inside = trees.Any(t => string.Equals(t.TrimEnd('\\'), cdir, StringComparison.OrdinalIgnoreCase))   // 4.18: only in the tree's own folder, never deeper
+                && !NoDecoyHere(System.IO.Path.GetDirectoryName(c.Path) ?? "");   // 4.16: decoys placed in such folders before are taken away (no alarm)
             if (inside) continue;
             DeleteDecoy(c.Path);
             canaries.TryRemove(c.Path, out _);
@@ -873,26 +1016,39 @@ internal sealed class RansomGuard : IBackground
 
     void SeedCanaries()
     {
-        var made = 0;
+        // 4.18: one decoy in the folder of each watched tree (never deeper, where people copy, move and rename their work) and three in the
+        // decoy folder of each data drive; at most 150 in all
         foreach (var tree in trees)
         {
             try
             {
-                var prefix = tree.TrimEnd('\\') + "\\";
-                var have = canaries.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (have.Count >= MaxTreeCanaries) continue;
-                var folders = new HashSet<string>(have.Select(k => System.IO.Path.GetDirectoryName(k) ?? ""), StringComparer.OrdinalIgnoreCase);
-                foreach (var folder in PickFolders(tree, MaxTreeCanaries))
-                {
-                    if (folders.Contains(folder)) continue;
-                    if (canaries.Keys.Count(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) >= MaxTreeCanaries) break;
-                    if (WriteCanary(folder)) made++;
-                }
+                if (canaries.Count >= MaxDecoys) break;
+                var dir = tree.TrimEnd('\\');
+                if (dir.Length <= 3 || NoDecoyHere(dir) || !Directory.Exists(dir)) continue;
+                var want = IsVault(dir) ? VaultDecoys : 1;
+                var have = canaries.Keys.Count(k => string.Equals(System.IO.Path.GetDirectoryName(k), dir, StringComparison.OrdinalIgnoreCase));
+                for (var i = have; i < want && canaries.Count < MaxDecoys; i++) if (!WriteCanary(dir)) break;
             }
             catch (Exception e) { Log.Write($"ransomware shield: decoy files could not be placed in a folder ({e.GetType().Name})"); }
         }
         canaryCount = canaries.Count;
         SaveCanaries();
+    }
+
+    /// <summary>4.18: the decoy folder in the root of a data drive, made hidden when it is not there yet; null when it cannot be made.</summary>
+    static string? Vault(string root)
+    {
+        try
+        {
+            var dir = System.IO.Path.Combine(root, VaultName);
+            if (!Directory.Exists(dir))
+            {
+                var di = Directory.CreateDirectory(dir);
+                di.Attributes |= FileAttributes.Hidden;
+            }
+            return dir;
+        }
+        catch (Exception) { return null; }
     }
 
     /// <summary>The folder itself and, breadth first, folders up to three levels below it. Never system, hidden or linked folders, never program or sync folders.</summary>
@@ -1009,7 +1165,7 @@ internal sealed class RansomGuard : IBackground
         if (!test)
         {
             try { sessions = Native.Sessions(); } catch (Exception) { sessions = new List<Native.WtsSession>(); }
-            try { suspects = FindSuspects(sessions); }
+            try { suspects = FindSuspects(sessions); if (cause == "canary") suspects.RemoveAll(x => DecoySafe(x.Name)); }   // 4.16
             catch (Exception e) { Log.Write($"ransomware shield: the writing programs could not be found ({e.GetType().Name})"); }
         }
 
@@ -1021,7 +1177,8 @@ internal sealed class RansomGuard : IBackground
         else
         {
             var head = cause == "canary"
-                ? "Possible ransomware: a protected decoy file was changed or deleted."
+                ? "Possible ransomware: protected decoy files were changed, renamed to a new ending or deleted together, which ordinary work does not do" + (canaryDetail.Length > 0 ? " (" + canaryDetail + ")." : ".")
+                  + " Check the server now: open the folders named and look for files with strange endings or ransom notes (readme, how_to_decrypt)."
                 : "Possible ransomware: about " + files + " files were changed within 10 seconds.";
             var who = "";
             if (suspects.Count > 0)

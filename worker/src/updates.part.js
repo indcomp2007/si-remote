@@ -821,7 +821,7 @@ async function deviceDiag(request, env) {
       try {
         const org = s && s.org_id ? await one(env, "SELECT name FROM orgs WHERE id = ?", s.org_id) : null;
         const people = await careMailTo(env, d);
-        await sendMail(env, people, `${s ? s.label : d.sub}: ${d.pc_name} cannot connect`, diagEmail(s, d, org, reasons, { serverOnline, portState, link, blocked }));
+        await queueAlert(env, people, d.sub, s ? s.label : d.sub, "pc-cannot-connect", `${d.pc_name}: ${reasons[0]}`, now, []);   // 4.8: in the 21:00 report
       } catch (e) { console.error("diag mail", e && e.message); }
     }
   }

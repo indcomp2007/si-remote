@@ -12,7 +12,7 @@ function backToServers() {
 
 function showConsole(cview) {
   closePop();
-  const v = cview === "devices" || cview === "care" || ((cview === "activity" || cview === "updates" || cview === "billing" || cview === "permissions") && isSuper()) ? cview : "servers";   // 2.9: care (everyone), permissions (super)   // 2.4: updates = Program versions (95-updates.js); 2.5: billing (37-billing.js)
+  const v = cview === "devices" || cview === "care" || ((cview === "activity" || cview === "updates" || cview === "billing" || cview === "permissions" || cview === "abroad") && isSuper()) ? cview : "servers";   // 2.9: care (everyone), permissions (super)   // 2.4: updates = Program versions (95-updates.js); 2.5: billing (37-billing.js)
   const again = S.view === "console" && conAlive();
   S.view = "console"; S.cview = v;
   if (!again) {
@@ -25,30 +25,30 @@ function showConsole(cview) {
   resetTimers();
   drawHeader();
   consoleDraw();
-  if (v === "devices") conLoadDevices(); else if (v === "activity") conLoadAudit(); else if (v === "updates") conLoadReleases(); else if (v === "permissions") conLoadPermissions(); else if (v === "care") { /* the box loads itself */ } else loadServers(true);
+  if (v === "devices") conLoadDevices(); else if (v === "activity") conLoadAudit(); else if (v === "updates") conLoadReleases(); else if (v === "permissions") conLoadPermissions(); else if (v === "abroad") conLoadAbroad(); else if (v === "care") { /* the box loads itself */ } else loadServers(true);
 }
 
 function consoleTick(back) {
   if (!conAlive()) return;
   conPairTick();
   if (S.cview === "servers" || S.cview === "billing") { if (back || due("conservers", 30000)) loadServers(true); }
-  else if (back) { if (S.cview === "devices") conLoadDevices(); else if (S.cview === "updates") conLoadReleases(); else if (S.cview === "permissions") conLoadPermissions(); else if (S.cview === "care") { /* its own Refresh */ } else conLoadAudit(); }
+  else if (back) { if (S.cview === "devices") conLoadDevices(); else if (S.cview === "updates") conLoadReleases(); else if (S.cview === "permissions") conLoadPermissions(); else if (S.cview === "abroad") conLoadAbroad(); else if (S.cview === "care") { /* its own Refresh */ } else conLoadAudit(); }
 }
 
 function conRefresh() {
   if (S.cview === "devices") conLoadDevices(); else if (S.cview === "activity") conLoadAudit(); else if (S.cview === "updates") conLoadReleases();
-  else if (S.cview === "permissions") conLoadPermissions(); else if (S.cview === "care") { ConCare.box = null; consoleDraw(); }
+  else if (S.cview === "permissions") conLoadPermissions(); else if (S.cview === "abroad") conLoadAbroad(); else if (S.cview === "care") { ConCare.box = null; consoleDraw(); }
   else loadServers().then(() => say("Updated.")).catch(sayErr);
 }
 
 function consoleDraw() {
   if (!conAlive()) return;
   const v = S.cview;
-  const tabs = [["servers", "Servers"], ["devices", "Devices"], ["care", "Care requests"]].concat(isSuper() ? [["activity", "Activity log"]] : []).concat(updTab()).concat(billingTab()).concat(isSuper() ? [["permissions", "Permissions"]] : []);   // 2.9
+  const tabs = [["servers", "Servers"], ["devices", "Devices"], ["care", "Care requests"]].concat(isSuper() ? [["activity", "Activity log"]] : []).concat(updTab()).concat(billingTab()).concat(isSuper() ? [["permissions", "Permissions"]] : []).concat(abrTab());   // 2.9; 4.10: Allowed abroad
   const nav = h("div", { class: "cnav", style: { alignItems: "center" } },
     tabs.map(([id, t]) => h("button", { type: "button", class: cx("cnb", id === v && "on"), "aria-current": id === v ? "page" : null, "data-fk": "cn-" + id, onclick: () => go(id === "servers" ? "#/console" : "#/console/" + id) }, t)),
     h("div", { class: "grow" }), h("button", { type: "button", class: "wbtn", "data-fk": "cn-refresh", onclick: conRefresh }, "Refresh"));
-  keepFocus(Con.page, () => mount(Con.page, nav, v === "devices" ? conDevices() : v === "activity" ? conActivity() : v === "updates" ? conUpdates() : v === "billing" ? conBilling() : v === "permissions" ? conPermissions() : v === "care" ? conCare() : conServers()));
+  keepFocus(Con.page, () => mount(Con.page, nav, v === "devices" ? conDevices() : v === "activity" ? conActivity() : v === "updates" ? conUpdates() : v === "billing" ? conBilling() : v === "permissions" ? conPermissions() : v === "abroad" ? conAbroad() : v === "care" ? conCare() : conServers()));
 }
 
 /* ───────── servers ───────── */
@@ -65,6 +65,7 @@ function conServers() {
     h("h1", { class: "h1", style: { marginBottom: "4px" } }, sup ? "All servers" : "Your servers"),
     h("p", { class: "sub", style: { margin: "0 0 4px" } }, plural(list.length, "server") + "  ·  " + online + " online now"),
     h("p", { class: "sub", id: "con-links", style: { margin: "0 0 14px" } }, conLinkSummary(list)),
+    sup && typeof conFind === "function" ? conFind() : null,   // 4.17
     sup && S.pending.length ? conPending() : null,
     sup && S.setups.length ? conSetups() : null,
     h("div", { class: "card" }, head,
@@ -94,7 +95,7 @@ function conServerRow(s) {
   const sub = [s.computer].concat(mayShowAddress() && s.hostname ? [s.hostname] : []).concat(s.needs16 ? ["needs the 1.6 update"] : []).filter(Boolean).join("  ·  ");
   return h("div", { class: "r g-con click", onclick: (e) => { if (!e.target.closest("button")) open(); } },
     h("span", { "data-l": "Status" }, pill(st.text, st.pill)),
-    h("span", { class: "nm", "data-l": "Server" }, h("span", { class: "nm1" }, s.label), h("span", { class: "nm2" }, sub)),
+    h("span", { class: "nm", "data-l": "Server" }, h("span", { class: "nm1" }, s.label, srvVerTag(s), srvFwTag(s)), h("span", { class: "nm2" }, sub)),   // 4.10: the SI Remote Server version
     h("span", { class: "cl", "data-l": "Client", title: s.client || null }, s.client || "—"),   // 2.5
     h("span", { "data-l": "Link" }, linkTag(s)),
     h("span", { "data-l": "Users now" }, val(z.users, num)),

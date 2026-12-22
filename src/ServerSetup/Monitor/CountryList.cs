@@ -263,6 +263,11 @@ internal static class CountryList
                 if (!Firewall.IsPublic(v)) return "";   // private, link-local, shared and reserved ranges are always allowed
                 var c = Now();
                 if (c.Blocked.Contains(v)) return "blocked";
+                // 4.9: India only (the direct link too), unless the address is on the list of allowed addresses
+                // 4.10: whatever the India-only switch says — a sign-in from outside India is blocked anyway (ForeignGuard); only the account's common list
+                // of addresses allowed abroad lets one through
+                var text = Firewall.FormatV4(v);
+                if (HomeCountry.IsForeign(text) == true && !BruteGuard.ForeignAllowed(text)) return "country";
                 if (!c.Active) return "";
                 var inList = c.Contains(v);
                 var allowMode = c.Settings.Mode == "allow";
@@ -386,12 +391,23 @@ internal static class CountryList
         }
     }
 
+    /// <summary>4.14: the SI Remote service's address (set by the monitor), for the copy of a country list the service keeps when ipdeny.com cannot be reached from this server.</summary>
+    public static string ServiceBase { get; set; } = "";
+
     internal static async Task<bool> DownloadOne(string cc, CancellationToken ct)
+    {
+        if (!IsCode(cc)) return false;
+        if (await DownloadFrom("https://www.ipdeny.com/ipblocks/data/aggregated/" + cc.ToLowerInvariant() + "-aggregated.zone", cc, ct)) return true;
+        // 4.14 (TSTALLY, 13 Dec 2026): a server that cannot reach ipdeny.com had no India list, so attackers abroad got India's 5 tries
+        var b = ServiceBase.TrimEnd('/');
+        if (b.Length > 0 && await DownloadFrom(b + "/api/country/" + cc.ToLowerInvariant(), cc, ct)) { Log.Write($"country list {cc}: taken from the SI Remote service (ipdeny.com could not be reached)"); return true; }
+        return false;
+    }
+
+    static async Task<bool> DownloadFrom(string url, string cc, CancellationToken ct)
     {
         try
         {
-            if (!IsCode(cc)) return false;
-            var url = "https://www.ipdeny.com/ipblocks/data/aggregated/" + cc.ToLowerInvariant() + "-aggregated.zone";
             using var response = await Client().GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!response.IsSuccessStatusCode) return false;
             if (response.Content.Headers.ContentLength is long len && len > MaxZoneBytes) return false;
@@ -481,8 +497,24 @@ internal static class HomeCountry
         }
     }
 
+    /// <summary>4.14: for the Security tab: whether the list is there, how many ranges, when it was written.</summary>
+    public static object Status()
+    {
+        Load();
+        string? at = null;
+        try { var fi = new FileInfo(CountryList.ZonePath(Code)); if (fi.Exists) at = new DateTimeOffset(fi.LastWriteTimeUtc).ToString("o"); } catch (Exception) { }
+        lock (Gate) return new { ready = starts.Length > 1000, ranges = starts.Length, updated = at };
+    }
+
     /// <summary>True when the list of India's addresses is loaded.</summary>
     public static bool Ready { get { Load(); lock (Gate) return starts.Length > 1000; } }
+
+    /// <summary>4.9: a copy of India's address ranges, sorted (empty while the list is not loaded).</summary>
+    public static List<(uint Start, uint End)> Ranges()
+    {
+        Load();
+        lock (Gate) return starts.Select((s, i) => (s, ends[i])).ToList();
+    }
 
     /// <summary>True: an IPv4 address outside India. False: in India. Null: it cannot be told (IPv6, or the list is not loaded yet).</summary>
     public static bool? IsForeign(string? addr)
@@ -510,8 +542,9 @@ internal static class HomeCountry
         try
         {
             var path = CountryList.ZonePath(Code);
-            if (File.Exists(path) && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromDays(7)) return;
-            if (DateTime.UtcNow - triedAt < TimeSpan.FromHours(1)) return;
+            var have = File.Exists(path);
+            if (have && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromDays(7)) return;
+            if (DateTime.UtcNow - triedAt < (have ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(10))) return;   // 4.14: every 10 minutes while there is none
             triedAt = DateTime.UtcNow;
             HardenStore.EnsureDir();
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);

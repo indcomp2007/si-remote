@@ -31,12 +31,20 @@ async function rawFetch(url, opts) {
     o.body = opts.body === undefined ? "{}" : typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
   }
   if (opts.signal) o.signal = opts.signal;
+  // 4.10: a read that gets no answer in 45 seconds ends with an error (and a Retry), never an endless loading page
+  let timer = null, timedOut = false;
+  if (!opts.signal && o.method === "GET" && typeof AbortController === "function") {
+    const ac = new AbortController(); o.signal = ac.signal;
+    timer = setTimeout(() => { timedOut = true; ac.abort(); }, 45000);
+  }
   let r;
   try { r = await fetch(url, o); }
   catch (e) {
+    if (timedOut) throw new ApiError(0, "The service took too long to answer. Try again in a moment.");
     if (e && e.name === "AbortError") throw e;
     throw new ApiError(0, readError(0));
   }
+  finally { if (timer) clearTimeout(timer); }
   if (r.status === 401 || r.status === 403) {
     // 403 from a monitor means the sign-in is no longer valid; 403 for a single action (for example "Only super-admins") carries its own sentence.
     let d = null; try { d = await r.clone().json(); } catch { /* not JSON */ }

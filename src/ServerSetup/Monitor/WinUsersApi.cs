@@ -129,6 +129,17 @@ internal sealed class WinUsersApi : IApiModule
         o["users"] = users;
         o["truncated"] = list.Truncated || items.Count > MaxListed;
         o["diag"] = Diag(sc);
+        // 4.10: members SI Remote took out of Administrators because they were added outside it (approve them to put them back)
+        var pend = new JsonArray();
+        foreach (var x in UserGuard.PendingAdmins()) pend.Add(new JsonObject { ["member"] = x.Member, ["at"] = x.At, ["failed"] = x.Failed });
+        o["adminPending"] = pend;
+        // 4.17: Windows users the new-user guard disabled (made outside SI Remote), waiting for approval; and the last refused sign-ins with the reason
+        var held = new JsonArray();
+        foreach (var x in UserGuard.Held()) held.Add(new JsonObject { ["name"] = x.Name, ["at"] = x.At });
+        o["userPending"] = held;
+        var refused = new JsonArray();
+        foreach (var r in Refusals.Find("", 15)) refused.Add(new JsonObject { ["at"] = r.At, ["user"] = r.User, ["addr"] = r.Addr, ["why"] = Refusals.Explain(r) });
+        o["refused"] = refused;
         return Ok(o);
     }
 
@@ -276,6 +287,17 @@ internal sealed class WinUsersApi : IApiModule
                 case "disable":
                 case "unlock": return SetState(top, MakeScope(Str(top, "scope") == "local"), who, action);
                 case "delete": return Delete(top, MakeScope(Str(top, "scope") == "local"), who);
+                case "approve-admin":   // 4.10: put back into Administrators a member SI Remote took out (added outside SI Remote)
+                case "dismiss-admin":   // 4.10: leave it out and forget it
+                {
+                    var member = (Str(top, "member") ?? "").Trim();
+                    if (member.Length == 0 || member.Length > 300) return Fail("Say which account.");
+                    var restore = action == "approve-admin";
+                    var error = UserGuard.ApproveAdmin(member, restore);
+                    if (error is not null) return Fail(error);
+                    Log.Write($"administrators: {member} {(restore ? "approved and put back into Administrators" : "left out of Administrators")} by {who.Name}");
+                    return Done(restore ? member + " is an administrator again." : member + " stays out of Administrators.");
+                }
                 default: return Fail("That action is not known.");
             }
         }
@@ -373,6 +395,7 @@ internal sealed class WinUsersApi : IApiModule
 
         var flags = LocalAccounts.UF_SCRIPT | LocalAccounts.UF_NORMAL_ACCOUNT | (neverExpires ? LocalAccounts.UF_DONT_EXPIRE_PASSWD : 0);
         var badField = 0;
+        UserGuard.Approve(name);   // 4.9: made through SI Remote, so the guard for users made outside it leaves this one alone
         var rc = sc.Run(() => LocalAccounts.AddUser(sc.Server, name, password, comment, flags, out badField));
         if (rc != 0)
         {
@@ -563,6 +586,7 @@ internal sealed class WinUsersApi : IApiModule
         }
         else if (action == "enable")
         {
+            UserGuard.Approve(name);   // 4.9: enabling a user here approves it (also one made outside SI Remote)
             flags &= ~LocalAccounts.UF_ACCOUNTDISABLE;
             done = name + " was enabled.";
         }

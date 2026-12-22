@@ -62,13 +62,36 @@ internal sealed class SecurityApi : IApiModule, IBackground
             case "restart-link": return manager.RestartLink(name);
             case "settings":
                 return manager.Settings(GetBool(o, "testBeforeClosing"), GetBool(o, "watchdog"), GetBool(o, "autoBlock"), GetMail(o), name, o.ContainsKey("mailTo") ? (GetStrings(o, "mailTo") ?? new List<string>()) : null);
-            case "block": return manager.Block(GetString(o, "ip"), name);
+            case "block":
+            {
+                var r = manager.Block(GetString(o, "ip"), name);
+                // 4.13: "block on all servers too": shared with the other servers through the service
+                if (GetBool(o, "all") == true && r.Status == 200 && Offenders.Address(GetString(o, "ip")) is { } ba) manager.ShareManual(ba);
+                return r;
+            }
+            case "sharedUnblock":
+            {
+                if (!who.Main) return MonitorContext.Error(SuperOnly, 403);
+                var sa = Offenders.Address(GetString(o, "ip"));
+                if (sa is null) return MonitorContext.Error("That is not an address like 88.214.25.124.");
+                return manager.SharedUnblock(sa, GetBool(o, "all") == true, name);
+            }
             case "unblock": return manager.Unblock(GetString(o, "ip"), name);
             case "bruteSave": return BruteSave(o, who);       // 2.3: wrong-password thresholds (super only)
             case "bruteUnblock": return BruteUnblock(o, who); // 2.3: one PC back (super only)
             case "bruteBlock": return BruteBlock(o, who);     // 2.4: one PC blocked by hand (super only; the only way a PC is ever blocked)
             case "bruteException": return BruteException(o, who);   // 2.9: an address never blocked automatically (super only)
-            case "singleSave": return SingleSave(o, who);     // 2.4.2: one session per person (super only)
+            case "singleSave": return SingleSave(o, who);
+            // 4.13: Windows Firewall can be turned ON from SI Remote (never off), by the main administrator, with a 10-minute safety net
+            case "firewallPlan":
+                if (!who.Main) return MonitorContext.Error(SuperOnly, 403);
+                return MonitorContext.JsonReply(new { ok = true, rdpPort = Firewall.RdpPort(), ports = FirewallOn.Plan().Select(x => new { proto = x.Proto, port = x.Port, program = x.Program, keep = x.Keep, lanOnly = x.LanOnly, note = x.Note }), firewall = FirewallOn.Status() });
+            case "firewallOn":
+                if (!who.Main) return MonitorContext.Error(SuperOnly, 403);
+                return manager.FirewallTurnOn(o.ContainsKey("keep") ? GetStrings(o, "keep") ?? new List<string>() : null, name);
+            case "firewallKeep":
+                if (!who.Main) return MonitorContext.Error(SuperOnly, 403);
+                return manager.FirewallKeep(name);     // 2.4.2: one session per person (super only)
             default: return MonitorContext.Error("Unknown action.");
         }
     }

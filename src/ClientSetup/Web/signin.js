@@ -327,6 +327,11 @@
     onUpdate(msg);
     if (Array.isArray(msg.servers)) state.servers = msg.servers.filter(function (s) { return s && typeof s.id === "string"; });
     if (typeof msg.server === "string") state.server = msg.server;
+    // 4.18: the program's version, under the links and in the header ("SI Remote 4.18")
+    if (typeof msg.version === "string" && /^[0-9.]{1,15}$/.test(msg.version)) {
+      var ver = document.getElementById("app-ver"); if (ver) ver.textContent = "SI Remote " + msg.version;
+      var bf = document.querySelector(".brand-foot"); if (bf) bf.textContent = "SI Remote " + msg.version;
+    }
     state.current = findServer(state.server) || state.servers[0] || null;
     // msg.hotkey is still sent by the host; since 2.4 the screens no longer announce it (the hotkey itself keeps working)
     if (msg.state !== "paused") stopCount();

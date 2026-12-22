@@ -17,6 +17,7 @@ internal static class AuthCheck
 {
     const int LOGON32_LOGON_NETWORK = 3;
     const int LOGON32_PROVIDER_DEFAULT = 0;
+    const int ERROR_NO_RDP_RIGHT = 1385;   // 4.17: ERROR_LOGON_TYPE_NOT_GRANTED, found by SI Remote itself (see RdpRight)
     const int ERROR_LOGON_FAILURE = 1326, ERROR_ACCOUNT_RESTRICTION = 1327, ERROR_INVALID_LOGON_HOURS = 1328, ERROR_INVALID_WORKSTATION = 1329,
         ERROR_PASSWORD_EXPIRED = 1330, ERROR_ACCOUNT_DISABLED = 1331, ERROR_ACCOUNT_EXPIRED = 1793, ERROR_PASSWORD_MUST_CHANGE = 1907, ERROR_ACCOUNT_LOCKED_OUT = 1909;
     const int MaxUser = 120, MaxPassword = 256;
@@ -77,6 +78,7 @@ internal static class AuthCheck
         {
             // a paused or blocked PC is answered without asking Windows
             var verdict = BruteGuard.Check(key, certFp);
+            if (verdict.State is "blocked" or "paused") Refusals.Note(CleanUser(user), verdict.State, "", addr, verdict.State);   // 4.17
             if (verdict.State == "blocked")
                 return new Answer(false, "blocked", "This PC is blocked after too many wrong passwords. Ask your administrator.", null);
             if (verdict.State == "paused")
@@ -107,6 +109,10 @@ internal static class AuthCheck
             }
             // only a wrong password or a locked account counts as a failure; the right password clears the PC's count and its pause (BruteGuard.Record);
             // anything else Windows said (disabled, must change, hours, a PC rule) and an error are only noted
+            // 4.17: a user SI Remote disabled because it was made outside SI Remote says so (only after Windows answered "disabled", i.e. never for a wrong password)
+            if (answer.Code == "disabled" && rc != ERROR_NO_RDP_RIGHT && UserGuard.IsHeld(Identity.ShortName(name)))
+                answer = new Answer(false, "disabled", "This user was made outside SI Remote and is waiting for your administrator's approval.", null);
+            if (!answer.Ok) Refusals.Note(name, answer.Code, rc == ERROR_NO_RDP_RIGHT ? "no-rdp" : UserGuard.IsHeld(Identity.ShortName(name)) ? "held" : "", addr, verdict.State);
             bool? failed = rc == 0 ? false : answer.Code is "wrong" or "locked" ? (bool?)true : (bool?)null;
             BruteGuard.Record(key, name, failed, null, certFp, addr);
             // 2.4: a pre-check that passed over the direct link makes the PC's address known-good (the relay path has no address: nothing to note)
@@ -159,7 +165,8 @@ internal static class AuthCheck
         var token = IntPtr.Zero;
         try
         {
-            if (LogonUserW(user, domain, password, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, out token)) return 0;
+            if (LogonUserW(user, domain, password, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, out token))
+                return RdpRight.Allowed(token) == false ? ERROR_NO_RDP_RIGHT : 0;   // 4.17: the password is right, but Windows would refuse Remote Desktop
             var rc = Marshal.GetLastWin32Error();
             return rc == 0 ? ERROR_LOGON_FAILURE : rc;
         }
@@ -200,6 +207,7 @@ internal static class AuthCheck
         ERROR_INVALID_LOGON_HOURS => new Answer(false, "hours", "You cannot sign in at this time.", null),
         ERROR_INVALID_WORKSTATION => new Answer(false, "pc", "This PC is not allowed for this user.", null),
         ERROR_ACCOUNT_RESTRICTION => new Answer(false, "disabled", "This account cannot sign in from here. Ask your administrator.", null),
+        ERROR_NO_RDP_RIGHT => new Answer(false, "disabled", "This user may not sign in by Remote Desktop on this server. Ask your administrator to add it to the Remote Desktop users.", null),
         _ => Error(),
     };
 

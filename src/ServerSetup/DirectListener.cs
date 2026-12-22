@@ -334,6 +334,8 @@ internal sealed class DirectListener : IDisposable
     /// <summary>Counts a failed handshake. After 5 within 60 seconds the address is blocked for 10 minutes (in memory only).</summary>
     void Strike(string addr, string fp, string why)
     {
+        // 4.10: an address inside a network (or this computer) is never blocked by an automatic rule, not even for 10 minutes in memory
+        if (SIRemote.Monitor.Firewall.IsLan(addr)) { AddEvent("refused", addr, fp); return; }
         var blockedNow = false;
         lock (gate)
         {
@@ -516,7 +518,7 @@ internal sealed class DirectListener : IDisposable
             try
             {
                 // 2.1: the usage monitor learns which PC a Windows sign-in came from by matching this local port with the sign-in event
-                if (rdp.Client.LocalEndPoint is IPEndPoint localEnd) DirectStore.AddConn(localEnd.Port, fp);
+                if (rdp.Client.LocalEndPoint is IPEndPoint localEnd) DirectStore.AddConn(localEnd.Port, fp, addr);   // 4.10: with the address
             }
             catch { /* identity is optional */ }
 

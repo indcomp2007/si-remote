@@ -130,10 +130,57 @@ function wuDrawList() {
     ].concat(u.locked ? [{ title: "Unlock", run: () => wuSimple(u, "unlock") }] : [], [{ title: "Delete…", run: () => wuDelete(u) }]), "wu-" + u.name)) : null));
   const head = h("div", { class: "gh " + gcls }, h("span", null, "User"), h("span", null, "State"), h("span", null, "Last sign-in"), can ? h("span") : null);
   keepFocus(E.list, () => mount(E.list,
+    wuUserPending(d, can),   // 4.17
+    wuAdminPending(d, can),
     h("div", { class: "ph2" }, h("h2", null, "Users"), pill(String((d.users || []).length), "gry")),
     head,
     body.length ? body : emptyRow((d.users || []).length ? "Nobody matches this search." : "There are no users to show."),
     d.truncated ? h("p", { class: "note", style: { margin: "8px 16px 12px" } }, "Only the first 300 users are shown. Use the search to narrow the list.") : null));
+}
+
+/** 4.17: Windows users made outside SI Remote (for example in Computer Management over Remote Desktop), which SI Remote disabled, waiting for approval;
+ *  and the last sign-ins the server refused, with the real reason. */
+function wuUserPending(d, can) {
+  const users = d.users || [];
+  const list = (Array.isArray(d.userPending) ? d.userPending : []).filter((x) => { const u = users.find((v) => String(v.name).toLowerCase() === String(x.name).toLowerCase()); return !u || u.enabled === false; });
+  const refused = Array.isArray(d.refused) ? d.refused : [];
+  if (!list.length && !refused.length) return null;
+  return h("div", { class: "blk", id: "wu-user-pending", style: { borderBottom: "1px solid var(--line2)" } },
+    list.length ? [
+      h("div", { class: "hint2 warn", style: { margin: "0 0 8px" } }, h("b", null, "Waiting for approval. "), "These Windows users were made outside SI Remote, so SI Remote disabled them. Approve one to enable it; it is never disabled again."),
+      list.map((x) => h("div", { class: "kvr", "data-held": x.name },
+        h("span", { class: "k mono" }, x.name, h("span", { class: "muted", style: { display: "block", fontWeight: "400", fontSize: "12px", fontFamily: "inherit" } }, "Disabled " + (x.at ? fmtWhen(x.at) : ""))),
+        h("span", { class: "v" }, can ? h("button", { type: "button", class: "wbtn sm pri", disabled: Wu.busy, "data-fk": "wu-held-" + x.name, onclick: () => wuSimple({ name: x.name }, "enable") }, "Approve and enable") : null))),
+    ] : null,
+    refused.length ? h("details", { style: { marginTop: list.length ? "10px" : "0" } }, h("summary", { class: "muted" }, "Last refused sign-ins (" + refused.length + ")"),
+      refused.map((f) => h("div", { class: "muted", style: { fontSize: "12px", padding: "2px 0" } }, fmtWhen(f.at) + " · " + (f.user || "?") + (f.addr ? " from " + f.addr : "") + " — " + f.why))) : null);
+}
+
+/** 4.10: accounts SI Remote took out of Administrators because they were added outside SI Remote; approving one puts it back. */
+function wuAdminPending(d, can) {
+  const list = Array.isArray(d.adminPending) ? d.adminPending : [];
+  if (!list.length) return null;
+  return h("div", { class: "blk", id: "wu-admin-pending", style: { borderBottom: "1px solid var(--line2)" } },
+    h("div", { class: "hint2 warn", style: { margin: "0 0 8px" } }, "These accounts were added to the Administrators group outside SI Remote, so SI Remote took them out again. Approve one to make it an administrator."),
+    list.map((x) => h("div", { class: "kvr", "data-member": x.member },
+      h("span", { class: "k mono" }, x.member, h("span", { class: "muted", style: { display: "block", fontWeight: "400", fontSize: "12px", fontFamily: "inherit" } },
+        (x.failed ? "Could not be taken out — check the server. " : "Taken out ") + (x.at ? fmtWhen(x.at) : ""))),
+      h("span", { class: "v", style: { display: "flex", gap: "6px", justifyContent: "flex-end" } },
+        can ? h("button", { type: "button", class: "wbtn sm pri", disabled: Wu.busy, "data-fk": "wu-apr-" + x.member, onclick: () => wuAdminDecide(x.member, true) }, "Approve as administrator") : null,
+        can ? h("button", { type: "button", class: "wbtn sm", disabled: Wu.busy, "data-fk": "wu-dis-" + x.member, onclick: () => wuAdminDecide(x.member, false) }, "Keep out") : null))));
+}
+
+async function wuAdminDecide(member, approve) {
+  if (approve) {
+    const yes = await confirmBox({ title: "Make " + member + " an administrator?", text: member + " gets full control of this server again. Approve it only if you know who added it and why.", okText: "Approve" });
+    if (!yes) return;
+  }
+  Wu.busy = true; wuDrawList();
+  try {
+    const r = await M.post("/api/winuser", { action: approve ? "approve-admin" : "dismiss-admin", member });
+    say((r && r.message) || (approve ? member + " is an administrator again." : member + " stays out of Administrators."));
+  } catch (e) { sayErr(e); }
+  finally { Wu.busy = false; await wuLoad(true); }
 }
 
 /* ───────── domain login ───────── */

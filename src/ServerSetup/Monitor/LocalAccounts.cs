@@ -343,7 +343,7 @@ internal static class LocalAccounts
 
     static string Str(IntPtr p) => p == IntPtr.Zero ? "" : Marshal.PtrToStringUni(p) ?? "";
 
-    // ───────── groups (only Administrators is read, only Remote Desktop Users is changed) ─────────
+    // ───────── groups (Remote Desktop Users is changed; 4.10: Administrators only by UserGuard and its approval) ─────────
 
     /// <summary>The name of a built-in group in this Windows' language (for example "Remote Desktop Users"), found with LookupAccountSid.</summary>
     public static string GroupName(string sidText)
@@ -420,6 +420,12 @@ internal static class LocalAccounts
 
     /// <summary>Removes "DOMAIN\name" from Remote Desktop Users (not a member counts as success).</summary>
     public static int RemoveFromRemoteDesktopUsers(string member) => ChangeGroup(RemoteDesktopUsersSid, member, false);
+
+    /// <summary>4.10: takes "DOMAIN\name" out of Administrators (UserGuard: added outside SI Remote). Not a member counts as success.</summary>
+    public static int RemoveFromAdministrators(string member) => ChangeGroup(AdministratorsSid, member, false);
+
+    /// <summary>4.10: puts "DOMAIN\name" back into Administrators (approved on the Windows users page). Already a member counts as success.</summary>
+    public static int AddToAdministrators(string member) => ChangeGroup(AdministratorsSid, member, true);
 
     static int ChangeGroup(string groupSid, string member, bool add)
     {

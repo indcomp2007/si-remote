@@ -61,11 +61,13 @@ internal sealed class MonitorService : ServiceBase
         store = new Store();
         enforcer = new Enforcer();
         agent = new Agent(cfg);
+        CountryList.ServiceBase = cfg.ProvisionBase;   // 4.14: country lists from the service when ipdeny.com cannot be reached
         ctx = new MonitorContext(cfg, store, enforcer, agent, () => latest);
         // 1.6 API modules. Each one answers its own routes (/api/network …, /api/accounts …, /api/security …) and may work in the background.
         modules.Add(new NetworkApi(ctx));
         modules.Add(new AccountsApi(ctx));
         modules.Add(new SecurityApi(ctx));
+        modules.Add(new FindApi(ctx));       // 4.17: the Find box (where an address is blocked, where a user is held)
         modules.Add(new WinUsersApi(ctx));   // 1.9: Windows users and password rules
         modules.Add(new BackupApi(ctx));     // 1.9: scheduled backups (also IBackground: its scheduler starts below)
         modules.Add(new TuningApi(ctx));     // 2.1: Smooth display (Remote Desktop policy values; also IBackground: writes a lost value again at start)
@@ -91,6 +93,7 @@ internal sealed class MonitorService : ServiceBase
         listener.Start();
         server = Task.Run(() => ServeLoop(cfg));
         relaying = Task.Run(() => RelayLoop(cfg));
+        if (agent.CanTalk) SharedBlocks.Start(agent, stop.Token);   // 4.13: shared attacker blocks, sent and fetched at once
     }
 
     protected override void OnStop()
@@ -129,6 +132,7 @@ internal sealed class MonitorService : ServiceBase
                     ctx.ReportSoon = false;   // 2.6 (FILES+PRINT): a module asked for this report
                     var today = store.Logins(1, int.MaxValue).Where(e => e.Time.Date == DateTime.Today).ToList();
                     var alerts = ctx!.Alerts.Drain(5);
+                    var attackers = SharedBlocks.FastWorks ? null : SharedBlocks.Report();   // 4.13: through the heartbeat only while the quick route is not there   // 4.13: own attacker blocks for the account-wide list, unblocks "on all servers", conflicts
                     var ok = await agent!.ReportAsync(new
                     {
                         version = AppInfo.Version,
@@ -145,10 +149,15 @@ internal sealed class MonitorService : ServiceBase
                         share = enforcer!.Snapshot().ShareDefaults().ToJson(),   // 2.6 (FILES+PRINT): the sharing defaults every PC of this server gets in its check-in answer
                         apps = RemoteApps.ForHeartbeat(),   // 2.6 RAPP: the published apps (null = unchanged since the last accepted report)
                         upd = UpdateAgent.Report(),   // 2.7: { state, version } of the update this monitor works on, or null (Console → Program versions)
+                        fwOff = FirewallOn.OffNow(),
+                        attackers,   // 4.13: Windows Firewall off for a profile in use (the console marks the server)
                         accounts = AccountCount.Get(),   // 2.9: { total, enabled, disabled, admins } Windows accounts, for "users committed"
+                        foreignLocal = ForeignAllow.MigrationReport(enforcer!.Snapshot().Port.AllowFrom),   // 4.10: once: this server's own foreign allowed addresses, for the account's common list
                     });
                     if (!ok && alerts.Count > 0) ctx.Alerts.Return(alerts);   // try again with the next report
                     if (ok && agent.Shared is { } shared) BadIps.ApplyShared(ctx, shared);   // 2.3: block here what the other servers blocked
+                    if (ok) ForeignAllow.Apply(agent.ForeignAllowList);
+                    if (ok && attackers is not null) SharedBlocks.Reported(attackers);   // 4.10: the account's common list of addresses allowed abroad
                     if (ok) RemoteApps.Reported(agent.AppsRev);   // 2.6 RAPP: the list goes again when the service holds another revision
                 }
             }
@@ -191,7 +200,8 @@ internal sealed class MonitorService : ServiceBase
                 {
                     failures = 0;
                     wait = Math.Clamp(poll.Next, 1, 300);
-                    if (poll.Report && ctx is not null) ctx.ReportSoon = true;   // 2.7: "Update now" waits in the heartbeat answer
+                    if (poll.Report && ctx is not null) ctx.ReportSoon = true;
+                    SharedBlocks.Noticed(poll.AttRev, poll.AttEpoch);   // 4.13: the account-wide attacker list changed: fetched within about a second   // 2.7: "Update now" waits in the heartbeat answer
                     foreach (var r in poll.Reqs ?? new List<RelayRequest>()) _ = Task.Run(() => Answer(r, cfg));
                 }
             }

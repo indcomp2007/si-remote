@@ -41,3 +41,7 @@ name = "MAILER"
 [[r2_buckets]]
 binding = "FILES"
 bucket_name = "siremote-files"
+
+# 4.8: daily alert reports at 21:00 IST (15:30 UTC). In the dashboard: Worker › Settings › Triggers › Cron Triggers › add "30 15 * * *".
+[triggers]
+crons = ["30 15 * * *"]

@@ -15,7 +15,7 @@
 
 import { connect } from "cloudflare:sockets";
 
-const WORKER_VERSION = "4.7";
+const WORKER_VERSION = "4.17";
 const RELAY_MIN_VERSION = "1.5";   // older monitors keep working for the routes they know
 const RELAY_NEW_VERSION = "1.6";   // the routes marked (1.6) below need a monitor of at least this version
 const PAIR_TTL_MS = 15 * 60 * 1000;
@@ -76,6 +76,10 @@ const RELAY_ADMIN_VERSION = "2.6";
 const RELAY_ONLY_26_ADMIN = new Set(["/api/message", "/api/power", "/api/accounts/bulk"]);
 RELAY_GET["/api/power"] = 4;   // what is set to happen on the server (a shutdown, a restart, a sign-out of everyone); both roles, a few seconds
 for (const p of RELAY_ONLY_26_ADMIN) RELAY_POST.add(p);
+// 4.17: the Find box (where an address is blocked, where a Windows user is held) — main administrator only, never shared between viewers
+const RELAY_FIND_VERSION = "4.17";
+RELAY_GET["/api/find"] = 0;
+RELAY_SUPER_SEE.add("/api/find");
 for (const p of ["/api/power", "/api/accounts/bulk"]) RELAY_SUPER_DO.add(p);
 // 2.6 (FILES+PRINT): the sharing defaults of a server — files, printing, copy and paste. Both roles may read; only the main administrator changes them.
 const RELAY_SHARE_VERSION = "2.6";
@@ -463,6 +467,8 @@ async function relayCall(env, { s, who, role, method, path, search, bodyText }) 
     throw new HttpError(409, `This server runs SI Remote ${s.version || "1.x"}. Update it to ${RELAY_ADMIN_VERSION} to use this.`);
   if (path === RELAY_SHARE_PATH && !versionAtLeast(s.version, RELAY_SHARE_VERSION))   // 2.6 (FILES+PRINT)
     throw new HttpError(409, `This server runs SI Remote ${s.version || "1.x"}. Update it to ${RELAY_SHARE_VERSION} to use this.`);
+  if (path === "/api/find" && !versionAtLeast(s.version, RELAY_FIND_VERSION))
+    throw new HttpError(409, `This server runs SI Remote ${s.version || "1.x"}. Update it to ${RELAY_FIND_VERSION} to search it.`);
   if (RELAY_SUPER_SEE.has(path) && role !== "super") throw new HttpError(403, "Only the main administrator can see this.");
   if (((method === "POST" && RELAY_SUPER_DO.has(path)) || (method === "GET" && path === "/api/backup")) && role !== "super")
     throw new HttpError(403, "Only the main administrator can do this.");
@@ -525,7 +531,8 @@ async function agentPoll(request, env) {
     next: hot ? HOT_POLL_SECONDS : idleSeconds(env),
     directMode: s.link_mode === "direct" ? "direct" : "tunnel", directRev: s.direct_rev || 0,
     reqs: rows.map((r) => ({ id: r.id, method: r.method, path: r.path, query: r.query || "", body: r.body, who: r.who, role: r.role })),
-    ...(s.install_now === 1 ? { report: true } : {}),   // 2.7: "Update now" is waiting: the monitor sends its report (heartbeat) soon to pick it up
+    ...(s.install_now === 1 ? { report: true } : {}),
+    ...(await attackersMark(env).catch(() => ({}))),   // 4.13: attRev / attEpoch of the shared attacker list   // 2.7: "Update now" is waiting: the monitor sends its report (heartbeat) soon to pick it up
   });
 }
 

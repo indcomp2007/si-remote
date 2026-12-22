@@ -64,7 +64,7 @@ internal sealed record SecurityDirect(string User, string Pc, string Address, Da
 /// </summary>
 internal sealed class SecurityManager
 {
-    const int PendingMinutes = 5, LinkAlertMinutes = 5, WatchdogMinutes = 10, RuleCheckMinutes = 10, MaxManual = 200, MaxShown = 100;
+    const int PendingMinutes = 5, LinkAlertMinutes = 5, WatchdogMinutes = 10, RuleCheckMinutes = 10, MaxManual = Firewall.MaxBlocked, MaxShown = 100;   // 4.9: MaxManual was 200
     const string Me = "SI Remote";
     const string Skip = "\u0001";   // returned by a rules change that turned out not to be needed
     // X.224 Connection Request with an RDP negotiation request (TLS and CredSSP), as a Remote Desktop client sends it first
@@ -479,7 +479,7 @@ internal sealed class SecurityManager
                 foreach (var row in s.Rows)
                 {
                     if (byHand.Count + state.Auto.Count >= Firewall.MaxBlocked) break;
-                    if (state.Auto.ContainsKey(row.Ip) || state.Exempt.ContainsKey(row.Ip) || byHand.Contains(row.Ip) || BruteGuard.IsException(row.Ip)) continue;   // 2.9: an exception is never blocked again
+                    if (state.Auto.ContainsKey(row.Ip) || state.Exempt.ContainsKey(row.Ip) || byHand.Contains(row.Ip) || BruteGuard.Spared(row.Ip)) continue;   // 2.9: an exception is never blocked again
                     // never blocked automatically: an address that signed in successfully, an allowed address, the emergency address
                     // (addresses inside the network and this computer are never offenders)
                     if (s.SignedInFrom.Contains(row.Ip) || row.Ip == em || Offenders.IsAllowed(row.Ip, p.Port.AllowFrom)) continue;
@@ -503,7 +503,7 @@ internal sealed class SecurityManager
         }
         if (alertFailed)
             ctx.Alerts.Raise("failed-signins", $"{s.Failed10m.ToString("N0", CultureInfo.InvariantCulture)} sign-ins failed within 10 minutes"
-                + (s.TopAddress10m.Length > 0 ? $", most of them from {s.TopAddress10m}" : ""));
+                + (s.TopAddress10m.Length > 0 ? $", most of them from {s.TopAddress10m}" : "") + ". " + FloodTrace.ActionSummary());   // 4.10: says what was done
     }
 
     static string Names(List<string> items) =>
@@ -729,6 +729,10 @@ internal sealed class SecurityManager
                 emergency = new { on = em is not null, until = em?.Until, address = em?.Address ?? "" },
             },
             autoBlock = p.Security.AutoBlock,
+            firewall = FirewallOn.Status(),
+            india = new { list = HomeCountry.Status(), only = BruteGuard.IndiaOnly, rule = BruteGuard.IndiaOnly ? Firewall.RuleEnabled(Firewall.ForeignRuleName) : null, error = Firewall.ForeignNote },   // 4.14; 4.15: the error when it could not be written
+            sharedBlocked = SharedBlocks.View(),   // 4.13: attackers blocked on the other servers of the account   // 4.13: Windows Firewall per profile, and the safety net after turning it on
+            lanBlocked = LanBlock.List().Select(x => new { ip = x.Addr, at = x.At, name = x.Name, users = x.Users, n = x.Count }).ToList(),   // 4.10: office PCs blocked after 5 failed sign-ins
             offenders = rows.Select(r => new
             {
                 ip = r.Ip,
@@ -766,6 +770,26 @@ internal sealed class SecurityManager
             pendingUntil = waiting ? until : null,
             applied,
         };
+    }
+
+    /// <summary>4.13: Windows Firewall on (never off), see <see cref="FirewallOn"/>.</summary>
+    public MonitorReply FirewallTurnOn(List<string>? keep, string who)
+    {
+        var (ok, message) = FirewallOn.TurnOn(ctx, keep, who);
+        return ok ? Answer(message) : Refuse(message);
+    }
+    /// <summary>4.13: a block made by hand "on all servers too".</summary>
+    public void ShareManual(string addr) { SharedBlocks.MarkManualAll(addr); ctx.ReportSoon = true; }
+    /// <summary>4.13: unblocks an address blocked on another server, here only or on every server.</summary>
+    public MonitorReply SharedUnblock(string addr, bool all, string who)
+    {
+        var (ok, message) = SharedBlocks.Unblock(ctx, addr, all, who);
+        return ok ? Answer(message) : Refuse(message);
+    }
+    public MonitorReply FirewallKeep(string who)
+    {
+        var (ok, message) = FirewallOn.Keep(ctx, who);
+        return ok ? Answer(message) : Refuse(message);
     }
 
     MonitorReply Answer(string? message = null) =>
@@ -1185,7 +1209,17 @@ internal sealed class SecurityManager
     };
 
     /// <summary>block: blocks one outside address at the Remote Desktop port until it is unblocked.</summary>
-    public MonitorReply Block(string? ip, string who)
+    /// <summary>4.10: the address that has emergency access now, or "" (none, or "any").</summary>
+    public string EmergencyAddress()
+    {
+        lock (gate) return state.Emergency is { } e && e.Until > DateTime.Now ? e.Address : "";
+    }
+
+    /// <summary>4.10: the last scan of failed sign-ins (every minute), or null before the first one.</summary>
+    public OffenderScan? LastScan { get { lock (gate) return scan; } }
+
+    /// <summary>4.10: <paramref name="foreign"/> = a block for an address outside India that is not on the account's common list: the port's own allowed list does not save it.</summary>
+    public MonitorReply Block(string? ip, string who, bool foreign = false)
     {
         var addr = Offenders.Address(ip);
         if (addr is null)
@@ -1193,13 +1227,28 @@ internal sealed class SecurityManager
                 ? "Addresses inside your own network, and this server itself, cannot be blocked here."
                 : "That is not an address like 88.214.25.124.");
         var p = ctx.Enforcer.Snapshot();
-        if (Offenders.IsAllowed(addr, p.Port.AllowFrom)) return Refuse("That address is on the list of allowed addresses. Remove it there first.");
+        if (!foreign && Offenders.IsAllowed(addr, p.Port.AllowFrom)) return Refuse("That address is on the list of allowed addresses. Remove it there first.");
         bool emergencyAddress;
         lock (gate) emergencyAddress = state.Emergency is { } e && e.Until > DateTime.Now && e.Address == addr;
         if (emergencyAddress) return Refuse("That address has emergency access now. End emergency access first.");
         var added = false;
         if (!p.Security.Blocked.Contains(addr))
         {
+            if (p.Security.Blocked.Count >= MaxManual && who == Me)
+            {
+                // 4.15 (TSTALLY, 13 Dec 2026: every new automatic block was refused once 3,000 addresses were blocked): the oldest automatic blocks
+                // make room (200 at a time). Blocks made by hand are never dropped this way.
+                List<string> drop;
+                lock (gate) drop = p.Security.Blocked.Where(a => state.Manual.TryGetValue(a, out var m) && m.By == Me).OrderBy(a => state.Manual[a].At).Take(200).ToList();
+                if (drop.Count > 0)
+                {
+                    var set = new HashSet<string>(drop, StringComparer.Ordinal);
+                    ctx.Enforcer.Mutate(c => { c.Security.Blocked.RemoveAll(set.Contains); return null; }, Me, $"{drop.Count} oldest automatic blocks dropped to make room (the list holds {MaxManual})");
+                    lock (gate) { foreach (var a in drop) state.Manual.Remove(a); SaveLocked(); }
+                    Log.Write($"blocked addresses: the list was full ({MaxManual}); the {drop.Count} oldest automatic blocks were dropped");
+                    p = ctx.Enforcer.Snapshot();
+                }
+            }
             if (p.Security.Blocked.Count >= MaxManual) return Refuse($"Up to {MaxManual} addresses can be blocked by hand. Unblock some first.");
             var error = ctx.Enforcer.Mutate(c =>
             {
@@ -1240,6 +1289,12 @@ internal sealed class SecurityManager
         if (text.StartsWith("::ffff:", StringComparison.OrdinalIgnoreCase)) text = text.Substring(7);
         if (!Firewall.TryParseAddress(text, out var v)) return Refuse("That is not an address like 88.214.25.124.");
         var addr = Firewall.FormatV4(v);
+        // 4.10: an office PC blocked after 5 failed sign-ins (every port)
+        if (!Firewall.IsPublic(v) && LanBlock.Remove(addr, who))
+        {
+            ctx.Enforcer.Event(who, "Failed sign-ins", "Office PC unblocked", $"{addr} was unblocked. 5 new failed sign-ins within 24 hours block it again.");
+            return Answer($"{addr} is no longer blocked. 5 new failed sign-ins within 24 hours block it again.");
+        }
         if (ctx.Enforcer.Snapshot().Security.Blocked.Contains(addr))
         {
             var error = ctx.Enforcer.Mutate(c => { c.Security.Blocked.RemoveAll(x => x == addr); return null; }, who, $"Unblocked {addr} at the Remote Desktop port");

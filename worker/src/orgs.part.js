@@ -183,6 +183,68 @@ async function orgLocal(env, org, create) {
 /** How many Windows accounts a server's monitor last reported (heartbeat stats.accounts.total), or null. */
 const statsAccounts = (s) => { try { const v = s.stats ? JSON.parse(s.stats) : null; return v && v.accounts && typeof v.accounts === "object" ? v.accounts : null; } catch { return null; } };
 
+/**
+ * 4.10: the Organisations list in a fixed number of queries (about 6, whatever the number of organisations). Before, every organisation cost
+ * about 10 queries and read the full inventory of every PC, so with many organisations the request ran into Cloudflare's per-request limits
+ * (D1 queries, CPU) and the page stayed on its loading skeleton. Gives the same rows as orgSummary + accJson did.
+ */
+async function orgListAll(env, who, superAdmin) {
+  const orgs = await orgsOf(env, who);
+  const out = [];
+  if (orgs.length) {
+    const ids = new Set(orgs.map((o) => o.id));
+    const full = (await all(env, "SELECT * FROM orgs")).filter((o) => ids.has(o.id));
+    const servers = (await all(env, "SELECT * FROM servers WHERE org_id IS NOT NULL ORDER BY label")).filter((x) => ids.has(x.org_id));
+    const devs = await all(env, "SELECT d.sub, d.id, d.tag, d.last_seen FROM devices d JOIN servers s ON s.sub = d.sub WHERE s.org_id IS NOT NULL");
+    const adminsN = new Map((await all(env, "SELECT org_id, COUNT(*) AS n FROM org_admins GROUP BY org_id")).map((r) => [r.org_id, r.n]));
+    const tagsOf = new Map();
+    for (const r of await all(env, "SELECT org_id, tag FROM org_tags ORDER BY sort, tag")) { if (!tagsOf.has(r.org_id)) tagsOf.set(r.org_id, []); tagsOf.get(r.org_id).push(r.tag); }
+    let mineB = new Map(), mineA = new Set();
+    if (!superAdmin) {
+      mineB = new Map((await all(env, "SELECT * FROM org_admins WHERE email = ?", who)).map((r) => [r.org_id, r]));
+      mineA = new Set((await all(env, "SELECT sub FROM admins WHERE email = ?", who)).map((r) => r.sub));
+    }
+    const devBySub = new Map();
+    for (const d of devs) { if (!devBySub.has(d.sub)) devBySub.set(d.sub, []); devBySub.get(d.sub).push(d); }
+    const now = Date.now();
+    for (const org of full.sort((x, y) => String(x.name).localeCompare(String(y.name), undefined, { sensitivity: "base" }))) {
+      const all_ = servers.filter((x) => x.org_id === org.id);
+      const real = all_.filter((x) => !x.is_local);
+      const subs = real.map((x) => x.sub);
+      let acc;
+      if (superAdmin) acc = { super: true, a: subs, b: true, all: true, tags: ["*"], perms: new Set(ORG_PERMS), name: null };
+      else {
+        const row = mineB.get(org.id), a = subs.filter((x) => mineA.has(x));
+        if (!row && !a.length) continue;
+        const b = !!(row && row.b), tags = b ? parseList(row.tags) : [];
+        acc = { super: false, a, b, all: tags.includes("*"), tags: tags.filter((t) => t !== "*"), perms: new Set(b ? parseList(row.perms).filter((p) => ORG_PERMS.includes(p)) : []), name: row ? row.name : null };
+      }
+      const pcs = all_.flatMap((x) => devBySub.get(x.sub) || []).filter((d) => accSeesPc(acc, d)).slice(0, ORG_PCS_MAX);
+      const local = all_.find((x) => x.sub === orgLocalSub(org)) || null;
+      const usersCreated = real.reduce((a, x) => { const v = statsAccounts(x); return v && Number.isFinite(Number(v.total)) ? (a ?? 0) + Number(v.total) : a; }, null);
+      let earliest = null;
+      for (const x of real) { const a = accountOf(x); if (a.renewsOn && (!earliest || a.renewsOn < earliest.renewsOn)) earliest = a; }
+      out.push({
+        id: org.id, name: org.name, createdAt: org.created_at, tags: tagsOf.get(org.id) || [],
+        servers: real.length, online: real.filter((x) => x.last_seen && now - x.last_seen < 15 * 60000).length,
+        pcs: pcs.length, pcsOnline: pcs.filter((d) => d.last_seen && now - d.last_seen < 12 * 60000).length, pcsNew: pcs.filter((d) => !d.tag).length,
+        localAdmins: adminsN.get(org.id) || 0,
+        usersCommitted: real.reduce((a, x) => a + (Number(x.users_committed) || 0), 0), usersUnlimited: real.some((x) => !(Number(x.users_committed) > 0)),
+        usersCreated, localCommitted: Number(org.local_committed) || 0,
+        localPcs: local ? pcs.filter((d) => d.sub === local.sub).length : 0, hasLocalKey: !!local,
+        renewsOn: earliest ? earliest.renewsOn : null, daysToRenewal: earliest ? earliest.daysToRenewal : null, billingMonths: earliest ? earliest.billingMonths : null,
+        me: accJson(acc),
+      });
+    }
+  }
+  // super-admins also get one row for the servers without an organisation
+  if (superAdmin) {
+    const loose = await all(env, "SELECT sub FROM servers WHERE org_id IS NULL");
+    if (loose.length) out.push({ id: null, name: null, servers: loose.length, subs: loose.map((r) => r.sub) });
+  }
+  return out;
+}
+
 async function orgSummary(env, org, acc) {
   const servers = await all(env, "SELECT * FROM servers WHERE org_id = ? AND is_local = 0 ORDER BY label", org.id);
   const pcs = await orgPcs(env, org, acc);
@@ -232,17 +294,12 @@ async function orgRoutes(env, who, path, method, body, ctx) {
   await orgLink(env);
 
   if (path === "/orgs" && method === "GET") {
-    const out = [];
-    for (const o of await orgsOf(env, who)) {
-      const org = await orgById(env, o.id), acc = await orgAccess(env, who, org);
-      if (acc) out.push({ ...(await orgSummary(env, org, acc)), me: accJson(acc) });
-    }
-    // super-admins also get one row for the servers without an organisation
-    if (superAdmin) {
-      const loose = await all(env, "SELECT sub FROM servers WHERE org_id IS NULL");
-      if (loose.length) out.push({ id: null, name: null, servers: loose.length, subs: loose.map((r) => r.sub) });
-    }
-    return json(out);
+    // 4.10: always an answer: after 20 seconds an error the page shows with Retry, never a request that stays pending
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 20000); });
+    const list = await Promise.race([orgListAll(env, who, superAdmin), late]).finally(() => clearTimeout(timer));
+    if (list === null) { console.error("orgs list: no answer within 20 seconds"); return json({ error: "The organisations took too long to load. Try again in a moment." }, 503); }
+    return json(list);
   }
   if (path === "/orgs" && method === "POST") {
     if (!superAdmin) return json({ error: "Only Solution Infotech can add organisations." }, 403);

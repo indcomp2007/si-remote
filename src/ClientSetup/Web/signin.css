@@ -138,6 +138,7 @@ a.link:hover, a.link:focus-visible { text-decoration: underline; outline: none; 
 .brand-text { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .brand-name { font-size: 21px; font-weight: 700; line-height: 1.15; letter-spacing: -.01em; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .brand-welcome { font-size: 13.5px; opacity: .9; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.app-ver { margin-top: 10px; text-align: center; font-size: 11px; color: #8a94a6; }
 .brand-foot { position: absolute; right: 16px; bottom: 9px; font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; opacity: .6; }
 
 /* form (below) */

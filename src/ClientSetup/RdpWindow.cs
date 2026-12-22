@@ -797,6 +797,7 @@ internal sealed class RdpWindow : Form
             // 2.7: "Updated to X" once after an update (the page keeps showing it), and the footer line while a downloaded update waits
             ["updatedTo"] = UpdateNotice.UpdatedToOnce(),
             ["updatePending"] = UpdateNotice.UpdatePending(),
+            ["version"] = AppInfo.Version,   // 4.18: shown on the page (owner, 22 Dec 2026)
         };
         u.Send(msg);
         ShowUi();

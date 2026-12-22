@@ -234,17 +234,17 @@ internal sealed class DirectApi : IApiModule, IBackground
             if (e.Kind != "blocked") continue;
             if (!DateTimeOffset.TryParse(e.At, out var at) || at <= lastEventAt) continue;
             if (at > newest) newest = at;
-            // 2.9: an address outside India is blocked with no end (unless it was unblocked by hand before)
-            if (BruteGuard.ReadSettings().ForeignBlock && HomeCountry.IsForeign(e.Addr) == true && !BruteGuard.IsException(e.Addr ?? ""))
+            // 4.9: every such address is blocked until an admin unblocks it (no 10-minute blocks), unless it is on the list of allowed addresses
+            if (BruteGuard.Spared(e.Addr)) continue;   // 4.10: LAN, the account's common list, or (India) this server's allowed addresses
+            var where = HomeCountry.IsForeign(e.Addr) == true ? $", outside {HomeCountry.Name}" : "";
+            try
             {
-                try
-                {
-                    var (ok, _) = BadIps.Add(ctx, e.Addr, null, "SI Remote", $"Many refused connections from outside {HomeCountry.Name}: blocked permanently");
-                    if (ok) { ctx.Alerts.Raise("direct-attack", $"{e.Addr}: many refused connections to the direct link, outside {HomeCountry.Name}: blocked permanently."); continue; }
-                }
-                catch (Exception x) { Log.Write($"direct link: permanent block of {e.Addr} failed ({x.GetType().Name})"); }
+                var (ok, message) = BadIps.Add(ctx, e.Addr, null, "SI Remote", $"Many refused connections to the direct link{where}: blocked until you unblock it");
+                ctx.Alerts.Raise("direct-attack", ok
+                    ? $"{e.Addr}: many refused connections to the direct link{where}. Blocked until you unblock it on the Security tab."
+                    : $"{e.Addr}: many refused connections to the direct link{where}. It could not be blocked: {message}");
             }
-            ctx.Alerts.Raise("direct-attack", $"Many refused connections to the direct link came from {e.Addr}. That address is blocked for 10 minutes.");
+            catch (Exception x) { Log.Write($"direct link: block of {e.Addr} failed ({x.GetType().Name})"); }
         }
         lastEventAt = newest;
     }

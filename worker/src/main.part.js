@@ -55,6 +55,8 @@ export default {
       if ((m = path.match(new RegExp(`^/api/complete/${ID_RE}$`))) && method === "POST") return await complete(request, env, m[1]);
       if (path === "/api/agent/heartbeat" && method === "POST") return await heartbeat(request, env);
       if (path === "/api/agent/poll" && method === "POST") return await agentPoll(request, env);
+      if (path === "/api/agent/attackers" && method === "POST") return await agentAttackers(request, env);   // 4.13
+      if (/^\/api\/country\/[a-z]{2}$/.test(path) && method === "GET") return await countryList(path.slice(-2));   // 4.14: India's list for servers that cannot reach ipdeny.com
       if (path === "/api/agent/relay-result" && method === "POST") return await agentRelayResult(request, env);
       if (path === "/api/agent/tunnel-token" && method === "POST") return await agentTunnelToken(request, env);
       if (path === "/api/agent/direct" && method === "POST") return await agentDirect(request, env);
@@ -113,6 +115,10 @@ export default {
       return json({ error: "server_error" }, 500);
     }
   },
+  // 4.8: cron "30 15 * * *" (21:00 IST) sends the day's queued alerts as two e-mails per person
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(sendDailyReports(env).catch((e) => console.error("daily reports", e && e.stack ? e.stack : e)));
+  },
 };
 
 // ───────────────────────── Database ─────────────────────────
@@ -155,6 +161,11 @@ async function ensureSchema(env) {
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS branding (sub TEXT PRIMARY KEY, name TEXT, color TEXT, welcome TEXT, logo TEXT, rev INTEGER NOT NULL DEFAULT 0)`),
     // 2.3: the addresses each server blocked by itself (wrong passwords, repeat offenders); every server receives the union of the others' in its heartbeat answer
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS blocked_shared (sub TEXT, addr TEXT, until INTEGER, reason TEXT, updated INTEGER, PRIMARY KEY (sub, addr))`),
+    // 4.13: attackers blocked on one server, shared with every server (own rule there, own cap); unblocked = lifted everywhere; flagged = a server saw it sign in
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS attack_blocks (ip TEXT PRIMARY KEY, kind TEXT, reason TEXT, first_sub TEXT, first_label TEXT, at INTEGER, updated INTEGER,
+      unblocked INTEGER NOT NULL DEFAULT 0, flagged TEXT, force INTEGER NOT NULL DEFAULT 0, servers INTEGER NOT NULL DEFAULT 1)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS attack_blocks_upd ON attack_blocks (updated)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS attack_blocks_sub ON attack_blocks (first_sub, at)`),
     // 2.4: uploaded program versions, which one is current, and settings such as the server update window (updates.part.js)
     ...updatesSchema(env),
     // 2.8: organisations, their tags, local admins (right B; right A stays in admins) and locked rules (orgs.part.js)
@@ -234,6 +245,8 @@ const SERVER_COLUMNS = [
   ["apps_rev", "INTEGER NOT NULL DEFAULT 0"],
   // 2.7: a super-admin pressed "Update now": the next heartbeat answer carries update.installNow (then it is cleared)
   ["install_now", "INTEGER NOT NULL DEFAULT 0"],
+  // 4.10: the public address the server's monitor reports from (its outgoing address), so every server's address is on the common list of addresses allowed abroad
+  ["agent_ip", "TEXT"],
   // 2.8: the organisation the server belongs to (orgs.id); client keeps the organisation's name
   ["org_id", "TEXT"],
   // 2.9: is_local = 1 for the hidden "local" entry of an organisation (its key lets PCs join with no server; never listed as a server);
@@ -647,8 +660,9 @@ async function heartbeat(request, env) {
   delete body.alerts;
   const meshRep = body.mesh; delete body.mesh;   // 4.7: { node, group } of the server's MeshCentral agent
   body.alertTo = alertTargets(body.alertTo);   // 4.6: the addresses chosen on the server's Security tab (empty = the admins); kept in stats for the key-expiry mail
-  const blocked = Array.isArray(body.blocked) ? body.blocked.slice(0, SHARED_MAX) : null;   // 2.3: null = an older monitor that does not share
-  delete body.blocked;
+  delete body.blocked;   // 4.9: blocks are per server; the list a monitor still sends is ignored
+  const foreignLocal = body.foreignLocal; delete body.foreignLocal;
+  const attRep = body.attackers; delete body.attackers;   // 4.13: { epoch, rev, add, unshare, conflict } from a 4.13 server   // 4.10: once per server: its own allowed addresses outside India, for the common list
   const apps = Array.isArray(body.apps) ? body.apps.slice(0, APPS_MAX) : null;   // 2.6 RAPP: null = unchanged (or an older monitor); an array replaces the list
   const appsRev = Number.isInteger(body.appsRev) && body.appsRev >= 0 ? body.appsRev : null;
   delete body.apps; delete body.appsRev;
@@ -661,11 +675,23 @@ async function heartbeat(request, env) {
   await run(env, "UPDATE servers SET last_seen = ?, stats = ?, version = ? WHERE sub = ?", Date.now(), stats, version, s.sub);
   await sweep(env).catch((e) => console.error("sweep", e));
   s.alertTo = body.alertTo;
+  s.version = version;   // 4.10: the daily e-mail names the version the server runs now
   await mailAlerts(env, s, alerts).catch((e) => console.error("alert mail", e));
   await keyExpiryCheck(env, s).catch((e) => console.error("key expiry", e));
   await billingCheck(env).catch((e) => console.error("billing check", e));   // 2.5: at most once a day for the whole account
-  const shared = await sharedBlocks(env, s, blocked).catch((e) => { console.error("shared blocks", e); return []; });
-  const out = { superAdmins: SUPER_ADMINS, admins: await serverAdmins(env, s.sub), label: s.label, shared };
+  // 4.9: security is per server — an empty list makes every monitor (old ones too) lift the blocks it took over from other servers
+  const out = { superAdmins: SUPER_ADMINS, admins: await serverAdmins(env, s.sub), label: s.label, shared: [] };
+  // 4.10: the account's common list of addresses allowed abroad (the servers' own addresses included); a failure sends nothing, so the server keeps its list
+  try {
+    const pip = clientIp(request);
+    if (publicV4(pip) && pip !== s.agent_ip) { await run(env, "UPDATE servers SET agent_ip = ? WHERE sub = ?", pip, s.sub); s.agent_ip = pip; }
+    await foreignMigrate(env, s, foreignLocal);
+    out.foreignAllow = await foreignAllowFor(env);
+  } catch (e) { console.error("foreign allow", e && e.message ? e.message : e); }
+  // 4.13: the account-wide list of attackers, as a delta (old servers send no "attackers" and keep getting shared: [])
+  if (attRep && typeof attRep === "object" && !Array.isArray(attRep)) {
+    try { out.attackers = await attackersSync(env, s, attRep); } catch (e) { console.error("attackers", e && e.message ? e.message : e); }
+  }
   out.appsRev = await storeServerApps(env, s, apps, appsRev).catch((e) => { console.error("server apps", e); return 0; });   // 2.6 RAPP: the revision held here (the monitor sends the list again when it differs)
   await addServerUpdate(env, out, version);   // 2.4: update:{ server:{ version, size, sha256 }, window } when a newer server release is current
   await serverInstallNow(env, s, out);
@@ -673,8 +699,6 @@ async function heartbeat(request, env) {
   return json(out);
 }
 
-const SHARED_MAX = 100;
-const SHARED_ANSWER_MAX = 200;
 /**
  * 2.6 (FILES+PRINT): the sharing defaults of a server as its monitor reports them at the heartbeat ({ transfer, print, clipboard }) and as every PC of
  * that server receives them in its check-in answer (share). Anything odd becomes the open defaults: files on, printing on, copy and paste "on".
@@ -733,62 +757,270 @@ async function serverAppsList(env, sub) {
   const rows = await all(env, "SELECT id, name, exe, args, icon, rev FROM server_apps WHERE sub = ? ORDER BY rev, id", sub);
   return rows.map((r) => ({ id: r.id, name: r.name, exe: r.exe, args: r.args || "", icon: r.icon || null, rev: Number(r.rev) || 0 }));
 }
-const SHARED_DAYS = 7;
+// ───────── 4.10: one account-wide list of addresses allowed abroad ─────────
+// A super-admin edits it in Console → Allowed abroad. Every server receives it (with every server's own public address added) in its heartbeat answer as
+// foreignAllow:["1.2.3.4","5.6.0.0/16",…]; it is the only thing that lets an address outside India sign in or reach Remote Desktop and the direct link.
+const FOREIGN_MAX = 500;
+const FOREIGN_KEY = "foreign_allow";
+
 /** True for a plain IPv4 address on the internet (the same idea as the server's Firewall.IsPublic): not private, loopback, link-local, CGNAT, multicast or reserved. */
 function publicV4(addr) {
-  if (!IPV4_RE.test(addr)) return false;
+  if (typeof addr !== "string" || !IPV4_RE.test(addr)) return false;
   const [a, b] = addr.split(".").map(Number);
   if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
   if (a === 100 && b >= 64 && b <= 127) return false;
   if (a === 169 && b === 254) return false;
   if (a === 172 && b >= 16 && b <= 31) return false;
   if (a === 192 && b === 168) return false;
+  if (a === 192 && b === 0 && addr.split(".")[2] === "0") return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
   return true;
 }
 
-/**
- * 2.3: the blocked list shared between the servers of the account. `blocked` is what the server blocked by itself ([{ addr, until, reason }],
- * until in ISO 8601 or milliseconds; the list replaces the server's earlier one; null leaves it as it was). The answer is the union of every OTHER
- * server's addresses that have not run out: [{ addr, until (ISO 8601), reason, from }], one row per address (the latest end wins), from = the server's label.
- * 2.4: an item with permanent: true has no end (it is stored with until = NULL, whatever "until" it carried, and answered as { until: null, permanent: true });
- * it stays until the source server stops sending it. A permanent row wins over any timed one for the same address.
- */
-async function sharedBlocks(env, s, blocked) {
-  const now = Date.now();
-  if (blocked !== null) {
-    const rows = [];
-    const seen = new Set();
-    for (const b of blocked) {
-      if (!b || typeof b !== "object") continue;
-      const addr = clean(b.addr, 15);
-      if (!publicV4(addr) || seen.has(addr)) continue;
-      const permanent = b.permanent === true;
-      const until = typeof b.until === "number" ? b.until : Date.parse(String(b.until || ""));
-      if (!permanent && (!Number.isFinite(until) || until <= now || until > now + SHARED_DAYS * 86400_000)) continue;
-      seen.add(addr);
-      rows.push({ addr, until: permanent ? null : Math.floor(until), reason: plainText(b.reason, 120) || "Blocked automatically" });
+/** "1.2.3.4" or "1.2.3.0/24" (8–32 bits) on the internet → its canonical text (the first address of the range, "/bits" unless 32); "" otherwise. */
+function foreignEntry(v) {
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/.exec(String(v ?? "").trim());
+  if (!m || !IPV4_RE.test(m[1])) return "";
+  const bits = m[2] === undefined ? 32 : Number(m[2]);
+  if (!Number.isInteger(bits) || bits < 8 || bits > 32) return "";
+  const n = m[1].split(".").reduce((acc, x) => (acc * 256) + Number(x), 0);
+  const size = 2 ** (32 - bits);
+  const start = Math.floor(n / size) * size;
+  const text = [24, 16, 8, 0].map((sh) => Math.floor(start / 2 ** sh) % 256).join(".");
+  if (!publicV4(text)) return "";
+  return bits === 32 ? text : `${text}/${bits}`;
+}
+
+/** The list as stored: [{ addr, note, by, at }]. */
+async function foreignList(env) {
+  try {
+    const v = JSON.parse(await settingGet(env, FOREIGN_KEY, "[]"));
+    return Array.isArray(v) ? v.filter((x) => x && typeof x === "object" && foreignEntry(x.addr) === x.addr) : [];
+  } catch { return []; }
+}
+async function foreignSave(env, list) { await settingSet(env, FOREIGN_KEY, JSON.stringify(list.slice(0, FOREIGN_MAX))); }
+
+/** Every server's own public addresses: [{ sub, label, ip }] (the direct address and the address its monitor reports from). */
+async function serverAddresses(env) {
+  const rows = await all(env, "SELECT sub, label, ip, agent_ip FROM servers ORDER BY label");
+  const out = [];
+  for (const r of rows) for (const ip of new Set([r.ip, r.agent_ip])) if (publicV4(ip)) out.push({ sub: r.sub, label: r.label || r.sub, ip });
+  return out;
+}
+
+/** What every server receives: the list and the servers' own addresses, each once. */
+async function foreignAllowFor(env) {
+  const set = new Set((await foreignList(env)).map((x) => x.addr));
+  for (const s of await serverAddresses(env)) set.add(s.ip);
+  return [...set].slice(0, 1000);
+}
+
+/** 4.10, once per server: the addresses outside India on its own allowed lists join the common list, so nothing that worked before 4.10 is lost. */
+async function foreignMigrate(env, s, raw) {
+  if (!Array.isArray(raw) || !raw.length) return;
+  const list = await foreignList(env);
+  const have = new Set(list.map((x) => x.addr));
+  const added = [];
+  for (const v of raw.slice(0, 50)) {
+    const addr = foreignEntry(v);
+    if (!addr || have.has(addr) || list.length >= FOREIGN_MAX) continue;
+    have.add(addr);
+    list.push({ addr, note: `From the allowed list of ${s.label || s.sub} (4.10 update)`, by: "server", at: Date.now() });
+    added.push(addr);
+  }
+  if (!added.length) return;
+  await foreignSave(env, list);
+  await audit(env, "server", s.sub, "Allowed abroad (moved from the server's own list)", added.join(", "));
+}
+
+/** Console routes (super-admins): GET /foreign-allow, POST /foreign-allow { addr, note }, POST /foreign-allow/remove { addr }. Null when not one of these. */
+// ───────── 4.10 (owner, 12 Dec 2026): 5 failed sign-ins from one address inside an office network are e-mailed at once ─────────
+// It can be malware or ransomware on a PC there. Who gets it: the server's usual alert people AND this account-wide list (super-admins
+// edit it on Console → Allowed abroad). The one place the default address is written:
+const LAN_ALERT_KEY = "lan_alert_to", LAN_ALERT_DEFAULT = ["admin@solutioninfotech.in", "support@solutioninfotech.in"];
+async function lanAlertTo(env) {
+  try { const v = JSON.parse(await settingGet(env, LAN_ALERT_KEY, "null")); if (Array.isArray(v)) return alertTargets(v); } catch { /* the default */ }
+  return LAN_ALERT_DEFAULT.slice();
+}
+async function lanAlertRoutes(env, who, path, method, body, ctx) {
+  if (path !== "/lan-alert-to") return null;
+  if (!isSuper(who) || ctx.only || ctx.onlyList) return json({ error: "Only super-admins can change who gets these e-mails." }, 403);
+  if (method === "GET") return json({ list: await lanAlertTo(env), max: 5 });
+  if (method !== "POST") return json({ error: "Not found." }, 404);
+  const raw = Array.isArray(body.list) ? body.list : String(body.list || "").split(/[\s,;]+/);
+  const list = alertTargets(raw.filter(Boolean));
+  if (raw.filter(Boolean).length !== list.length) return json({ error: "Enter up to 5 valid e-mail addresses." }, 400);
+  await settingSet(env, LAN_ALERT_KEY, JSON.stringify(list));
+  await audit(env, who, null, "Office-network sign-in alerts: recipients", list.join(", ") || "(only each server's alert people)");
+  return json({ ok: true, list });
+}
+
+/* ───────── 4.13: attackers blocked on all servers ─────────
+   Owner, 13 Dec 2026: "if an IP is attacking and is blocked for one server, it must be blocked for all servers" (scope "attackers only").
+   Each 4.13 server reports its new blocks with a kind (foreign, names, flood, direct, manual, wrong). Scope "attackers" shares every kind but "wrong"
+   (a real user's 5 wrong passwords block only that server); "all" shares every block; "off" none. Servers get a delta after their last rev, or the
+   whole list (newest 5,000) when their epoch differs (first time, or the scope changed). Servers ≤4.12 keep receiving shared: [] (their caps were small). */
+const SHARE_SCOPE_KEY = "block_share_scope", SHARE_EPOCH_KEY = "block_share_epoch", SHARE_SCOPES = ["attackers", "all", "off"];
+const ATT_KINDS = ["foreign", "names", "flood", "direct", "manual", "wrong"], ATT_MAX = 5000, ATT_DELTA = 1000, ATT_RATE = 500;
+const ATT_KIND_LABEL = { foreign: "Outside India", names: "Fake or disabled user names", flood: "Flood / many user names", direct: "Direct-link flood", manual: "Blocked by hand (all servers)", wrong: "Wrong passwords" };
+async function shareScope(env) { const v = await settingGet(env, SHARE_SCOPE_KEY, "attackers"); return SHARE_SCOPES.includes(v) ? v : "attackers"; }
+async function shareEpoch(env) { return String(await settingGet(env, SHARE_EPOCH_KEY, "1")); }
+function attActive(scope) {
+  return `unblocked = 0 AND (flagged IS NULL OR force = 1)` + (scope === "all" ? "" : ` AND kind <> 'wrong'`);
+}
+function v4num(a) { const p = String(a).split(".").map(Number); return ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3]; }
+function inEntries(ip, entries) {
+  const n = v4num(ip);
+  for (const e of entries) {
+    const [base, bits] = String(e).split("/"); const b = bits ? Number(bits) : 32;
+    if (!IPV4_RE.test(base) || !(b >= 0 && b <= 32)) continue;
+    const mask = b === 0 ? 0 : (0xFFFFFFFF << (32 - b)) >>> 0;
+    if (((n & mask) >>> 0) === ((v4num(base) & mask) >>> 0)) return true;
+  }
+  return false;
+}
+async function attackersSync(env, s, rep) {
+  const scope = await shareScope(env), epoch = await shareEpoch(env);
+  const now = Date.now(); let seq = 0; const stamp = () => now * 1000 + (seq++);
+  const label = plainText(s.label, 60) || "a server";
+  const stmts = [];
+  const ipList = (v, max) => (Array.isArray(v) ? v : []).slice(0, max).map((x) => String(x || "").trim()).filter(publicV4);
+  for (const ip of ipList(rep.unshare, 200))
+    stmts.push(env.DB.prepare("UPDATE attack_blocks SET unblocked = 1, updated = ? WHERE ip = ? AND unblocked = 0").bind(stamp(), ip));
+  for (const ip of ipList(rep.conflict, 200))
+    stmts.push(env.DB.prepare("UPDATE attack_blocks SET flagged = ?, updated = ? WHERE ip = ? AND force = 0 AND flagged IS NULL").bind("signed in successfully on " + label, stamp(), ip));
+  const adds = Array.isArray(rep.add) ? rep.add.slice(0, 100) : [];
+  if (adds.length && scope !== "off") {
+    const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM attack_blocks WHERE first_sub = ? AND at > ?").bind(s.sub, now - 3600_000).first();
+    let room = ATT_RATE - (Number(r && r.n) || 0);
+    const allowed = await foreignAllowFor(env);
+    for (const x of adds) {
+      if (room <= 0) break;
+      const ip = String((x && x.addr) || "").trim();
+      const kind = ATT_KINDS.includes(x && x.kind) ? x.kind : "";
+      if (!publicV4(ip) || !kind || inEntries(ip, allowed)) continue;
+      const u = stamp();
+      stmts.push(env.DB.prepare(`INSERT INTO attack_blocks (ip, kind, reason, first_sub, first_label, at, updated) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ip) DO UPDATE SET servers = attack_blocks.servers + 1,
+          updated = CASE WHEN attack_blocks.unblocked = 1 OR (attack_blocks.kind = 'wrong' AND excluded.kind <> 'wrong') THEN excluded.updated ELSE attack_blocks.updated END,
+          kind = CASE WHEN attack_blocks.kind = 'wrong' THEN excluded.kind ELSE attack_blocks.kind END,
+          at = CASE WHEN attack_blocks.unblocked = 1 THEN excluded.at ELSE attack_blocks.at END,
+          unblocked = 0`).bind(ip, kind, plainText(x.reason, 120), s.sub, label, now, u));
+      room--;
     }
-    const stmts = [env.DB.prepare("DELETE FROM blocked_shared WHERE sub = ?").bind(s.sub)];
-    for (const r of rows) stmts.push(env.DB.prepare("INSERT INTO blocked_shared (sub, addr, until, reason, updated) VALUES (?, ?, ?, ?, ?)").bind(s.sub, r.addr, r.until, r.reason, now));
-    await env.DB.batch(stmts);
   }
-  await run(env, "DELETE FROM blocked_shared WHERE until IS NOT NULL AND until <= ?", now);
-  const others = await all(env, `SELECT b.addr, b.until, b.reason, s.label FROM blocked_shared b JOIN servers s ON s.sub = b.sub
-    WHERE b.sub != ? AND (b.until IS NULL OR b.until > ?) ORDER BY (b.until IS NULL) DESC, b.until DESC LIMIT ?`, s.sub, now, SHARED_ANSWER_MAX * 2);
-  const best = new Map();
-  for (const o of others) {
-    if (best.has(o.addr)) continue;
-    const row = { addr: o.addr, until: o.until === null ? null : new Date(o.until).toISOString(), reason: o.reason, from: o.label || "" };
-    if (o.until === null) row.permanent = true;
-    best.set(o.addr, row);
+  if (stmts.length) await env.DB.batch(stmts);
+  const cols = "ip, kind, reason, first_label, at, force, updated, unblocked, flagged";
+  const item = (r) => ({ addr: r.ip, kind: r.kind, reason: String(r.reason || "").slice(0, 100), from: r.first_label, at: r.at, force: r.force === 1 || undefined });
+  const rev = Number(rep.rev) || 0;
+  if (scope === "off") return { epoch, rev: stamp(), full: true, add: [], remove: [] };
+  if (rep.epoch !== epoch || rev <= 0) {
+    const top = await env.DB.prepare("SELECT MAX(updated) AS m FROM attack_blocks").first();
+    const rows = (await env.DB.prepare(`SELECT ${cols} FROM attack_blocks WHERE ${attActive(scope)} ORDER BY at DESC LIMIT ${ATT_MAX}`).all()).results || [];
+    return { epoch, rev: Number(top && top.m) || 1, full: true, add: rows.map(item), remove: [] };
   }
-  return [...best.values()].slice(0, SHARED_ANSWER_MAX);
+  const rows = (await env.DB.prepare(`SELECT ${cols}, (${attActive(scope)}) AS live FROM attack_blocks WHERE updated > ? ORDER BY updated LIMIT ${ATT_DELTA}`).bind(rev).all()).results || [];
+  return { epoch, rev: rows.length ? rows[rows.length - 1].updated : rev, full: false, more: rows.length >= ATT_DELTA,
+    add: rows.filter((r) => r.live === 1).map(item), remove: rows.filter((r) => r.live !== 1).map((r) => r.ip) };
+}
+
+/** GET /api/country/xx (4.14): the ipdeny.com list of a country, cached a day at the edge (public data), for servers that cannot reach ipdeny.com themselves. */
+async function countryList(cc) {
+  const r = await fetch("https://www.ipdeny.com/ipblocks/data/aggregated/" + cc + "-aggregated.zone", { cf: { cacheTtl: 86400, cacheEverything: true } }).catch(() => null);
+  if (!r || !r.ok) return new Response("not available", { status: 502 });
+  const text = await r.text();
+  if (text.length > 2_000_000 || !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/m.test(text)) return new Response("not available", { status: 502 });
+  return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=86400" } });
+}
+
+/** POST /api/agent/attackers (4.13): a server sends its new attacker blocks at once and gets the delta of the account-wide list (seconds, not the 5-minute report). */
+async function agentAttackers(request, env) {
+  const s = await agentServer(request, env);
+  if (!s) return json({ error: "unknown_server" }, 403);
+  let text = "", body = {};
+  try { text = await request.text(); if (text.length <= 32_768) body = JSON.parse(text); } catch { /* empty */ }
+  if (text.length > 32_768) return json({ error: "too_large" }, 413);
+  if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+  return json({ attackers: await attackersSync(env, s, body) });
+}
+/** 4.13: for the fast poll: the newest change of the list and the epoch, so a server fetches the delta within seconds. */
+async function attackersMark(env) {
+  const r = await env.DB.prepare("SELECT MAX(updated) AS m FROM attack_blocks").first().catch(() => null);
+  return { attRev: Number(r && r.m) || 0, attEpoch: await shareEpoch(env) };
+}
+
+/** Console → Allowed abroad → "Blocked on all servers": the list (search), the scope, unblock everywhere, block a flagged address anyway. Super-admins. */
+async function attackRoutes(env, who, path, method, body, ctx) {
+  if (path !== "/attack-blocks") return null;
+  if (!isSuper(who) || ctx.only || ctx.onlyList) return json({ error: "Only super-admins can see or change the addresses blocked on all servers." }, 403);
+  if (method === "GET") {
+    const scope = await shareScope(env);
+    const q = String((ctx.url && ctx.url.searchParams.get("q")) || "").trim().slice(0, 60);
+    const like = "%" + q.replace(/[%_\\]/g, (c) => "\\" + c) + "%";
+    const where = q ? `WHERE ip LIKE ? ESCAPE '\\' OR first_label LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\'` : "";
+    const st = env.DB.prepare(`SELECT ip, kind, reason, first_label, at, unblocked, flagged, force, servers FROM attack_blocks ${where} ORDER BY (flagged IS NOT NULL AND force = 0 AND unblocked = 0) DESC, at DESC LIMIT 500`);
+    const list = ((q ? await st.bind(like, like, like).all() : await st.all()).results) || [];
+    const counts = await env.DB.prepare(`SELECT SUM(CASE WHEN ${attActive(scope)} THEN 1 ELSE 0 END) AS live, SUM(CASE WHEN flagged IS NOT NULL AND force = 0 AND unblocked = 0 THEN 1 ELSE 0 END) AS flagged, COUNT(*) AS n FROM attack_blocks`).first();
+    return json({ scope, scopes: SHARE_SCOPES, kinds: ATT_KIND_LABEL, list, live: Number(counts && counts.live) || 0, flagged: Number(counts && counts.flagged) || 0, total: Number(counts && counts.n) || 0, max: ATT_MAX });
+  }
+  if (method !== "POST") return json({ error: "Not found." }, 404);
+  const u = Date.now() * 1000;
+  if (body.action === "scope") {
+    if (!SHARE_SCOPES.includes(body.scope)) return json({ error: "Choose attackers, all or off." }, 400);
+    await settingSet(env, SHARE_SCOPE_KEY, body.scope);
+    await settingSet(env, SHARE_EPOCH_KEY, String(Date.now()));   // every server takes the whole list again at its next report
+    await audit(env, who, null, "Blocked on all servers: scope", body.scope);
+    return json({ ok: true, scope: body.scope });
+  }
+  const ip = String(body.ip || "").trim();
+  if (!publicV4(ip)) return json({ error: "That is not an address on the internet." }, 400);
+  if (body.action === "unblock") {
+    const r = await env.DB.prepare("UPDATE attack_blocks SET unblocked = 1, updated = ? WHERE ip = ? AND unblocked = 0").bind(u, ip).run();
+    if (!r.meta || !r.meta.changes) return json({ error: "That address is not blocked on all servers." }, 404);
+    await audit(env, who, null, "Blocked on all servers: unblocked", ip);
+    return json({ ok: true });
+  }
+  if (body.action === "force") {
+    const r = await env.DB.prepare("UPDATE attack_blocks SET force = 1, updated = ? WHERE ip = ? AND flagged IS NOT NULL").bind(u, ip).run();
+    if (!r.meta || !r.meta.changes) return json({ error: "That address is not flagged." }, 404);
+    await audit(env, who, null, "Blocked on all servers: blocked anyway (was flagged)", ip);
+    return json({ ok: true });
+  }
+  return json({ error: "Not found." }, 404);
+}
+
+async function foreignRoutes(env, who, path, method, body, ctx) {
+  const ar = await attackRoutes(env, who, path, method, body, ctx);
+  if (ar) return ar;
+  const la = await lanAlertRoutes(env, who, path, method, body, ctx);
+  if (la) return la;
+  if (path !== "/foreign-allow" && path !== "/foreign-allow/remove") return null;
+  if (!isSuper(who) || ctx.only || ctx.onlyList) return json({ error: "Only super-admins can change the addresses allowed abroad." }, 403);
+  if (path === "/foreign-allow" && method === "GET")
+    return json({ list: await foreignList(env), servers: await serverAddresses(env), max: FOREIGN_MAX });
+  if (method !== "POST") return json({ error: "Not found." }, 404);
+  const addr = foreignEntry(body.addr);
+  if (!addr) return json({ error: "Enter an address on the internet such as 88.214.25.124, or a range such as 88.214.25.0/24 (8 to 32 bits). Addresses inside a network are always allowed." }, 400);
+  const list = await foreignList(env);
+  if (path === "/foreign-allow/remove") {
+    const next = list.filter((x) => x.addr !== addr);
+    if (next.length === list.length) return json({ error: "That address is not on the list." }, 404);
+    await foreignSave(env, next);
+    await audit(env, who, null, "Allowed abroad: removed", addr);
+    return json({ ok: true, list: next });
+  }
+  if (list.some((x) => x.addr === addr)) return json({ error: "That address is on the list already." }, 409);
+  if (list.length >= FOREIGN_MAX) return json({ error: `Up to ${FOREIGN_MAX} addresses can be allowed. Remove some first.` }, 409);
+  list.push({ addr, note: plainText(body.note, 80), by: who, at: Date.now() });
+  await foreignSave(env, list);
+  await audit(env, who, null, "Allowed abroad: added", addr + (body.note ? ` (${plainText(body.note, 80)})` : ""));
+  return json({ ok: true, list });
 }
 
 const ALERT_ID_RE = /^[a-f0-9]{12}$/;
 const ALERT_KIND_RE = /^[a-z][a-z-]{1,23}$/;
 const ALERT_MAIL_PER_HOUR = 12;
-const ALERT_KIND_LABEL = { quota: "Folder quota", brute: "Wrong passwords", exposed: "Remote Desktop port open to the internet", billing: "Period", power: "Server power", "signin-digest": "Sign-in attempts blocked (once a day)" };   // 2.2: shown above the text of an alert of this kind in the e-mail; 2.5: billing = the renewal e-mails
+const ALERT_KIND_LABEL = { quota: "Folder quota", brute: "Wrong passwords", exposed: "Remote Desktop port open to the internet", billing: "Period", power: "Server power", "signin-digest": "Sign-in attempts blocked (once a day)", "direct-signin": "Signed in without SI Remote", "pc-cannot-connect": "PC could not connect", "new-user": "Windows user made outside SI Remote", "foreign-signin": "Signed in from outside India — blocked", "admin-group": "Administrator added outside SI Remote", flood: "Flood of failed sign-ins", "lan-attempts": "Failed sign-ins from inside the office network", firewall: "Windows Firewall" };   // 4.13: turned on from SI Remote, or switched back by the safety net   // 2.2: shown above the text of an alert of this kind in the e-mail; 2.5: billing = the renewal e-mails
 
 /** 4.6: up to 5 valid, distinct, lower-case addresses from the server's report; anything else is dropped. */
 function alertTargets(v) {
@@ -809,7 +1041,7 @@ async function mailAlerts(env, s, raw) {
   const fresh = [];
   for (const a of raw) {
     if (!a || typeof a !== "object") continue;
-    const id = String(a.id || ""), kind = String(a.kind || ""), text = plainText(a.text, 300);
+    const id = String(a.id || ""), kind = String(a.kind || ""), text = plainText(a.text, 900);   // 4.10: was 300, which cut off the advice in the office-PC and abroad alerts
     if (!ALERT_ID_RE.test(id) || !ALERT_KIND_RE.test(kind) || !text) continue;
     if (await env.REQS.get(`al:${id}`)) continue;
     await env.REQS.put(`al:${id}`, "1", { expirationTtl: 86400 });
@@ -818,16 +1050,70 @@ async function mailAlerts(env, s, raw) {
     fresh.push({ kind, text, at, lines });
   }
   if (!fresh.length) return;
+  // 4.8: everything except ransomware waits for the 21:00 report
+  const people0 = await alertPeople(env, s);
+  for (const a of fresh.filter((x) => !ALERT_NOW.has(x.kind))) await queueAlert(env, people0, s.sub, (s.label || s.sub) + (s.version ? ` · SI Remote Server ${clean(s.version, 20)}` : ""), a.kind, a.text, a.at, a.lines);   // 4.10: the version beside the server's name in the 21:00 report
+  fresh.splice(0, fresh.length, ...fresh.filter((x) => ALERT_NOW.has(x.kind)));
+  if (!fresh.length) return;
   // A broken or hostile server must not be able to fill people's mailboxes.
   const capKey = `alc:${s.sub}`;
   const sent = parseInt((await env.REQS.get(capKey)) || "0", 10);
   if (sent >= ALERT_MAIL_PER_HOUR) { console.error("alert mail limit reached for", s.sub); return; }
   await env.REQS.put(capKey, String(sent + 1), { expirationTtl: 3600 });
 
-  const people = await alertPeople(env, s);
-  const subject = fresh.length === 1 ? `${s.label}: ${fresh[0].text}` : `${s.label}: ${fresh.length} alerts`;
+  let people = await alertPeople(env, s);
+  if (fresh.some((a) => a.kind === "lan-attempts")) people = [...new Set([...people, ...(await lanAlertTo(env))])];   // 4.10
+  const subject = fresh.length === 1 ? `${s.label}: ${fresh[0].text.length > 140 ? fresh[0].text.slice(0, 139) + "…" : fresh[0].text}` : `${s.label}: ${fresh.length} alerts`;
   await sendMail(env, people, subject, alertEmail(s, fresh));
   await audit(env, "server", s.sub, "Alert e-mailed", fresh.map((a) => a.text).join(" · "));
+}
+
+// ───────── 4.8: daily reports at 21:00 IST instead of an e-mail per alert ─────────
+const ALERT_NOW = new Set(["ransomware", "new-user", "foreign-signin", "admin-group", "flood", "lan-attempts", "firewall"]);   // 4.13: Windows Firewall turned on / switched back: at once   // 4.10: sign-ins from abroad, administrators added outside SI Remote and floods too   // still e-mailed at once (4.9: a Windows user made outside SI Remote too)
+const BLOCK_KINDS = new Set(["signin-digest", "brute", "failed-signins", "exposed", "direct-attack"]);   // → "Block list" e-mail; the rest → "Sign-in report"
+let alertQueueReady = false;
+
+/** Keeps one alert for the 21:00 report of each recipient. */
+async function queueAlert(env, people, sub, label, kind, text, at, lines) {
+  if (!alertQueueReady) {
+    await run(env, "CREATE TABLE IF NOT EXISTS alert_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, sub TEXT, label TEXT, kind TEXT, text TEXT, at INTEGER, lines TEXT, people TEXT)");
+    alertQueueReady = true;
+  }
+  await run(env, "INSERT INTO alert_queue (sub, label, kind, text, at, lines, people) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    sub, label || sub, kind, text, at || Date.now(), JSON.stringify(lines || []), JSON.stringify(people || []));
+}
+
+/** Cron: per recipient, one "Sign-in report" and one "Block list" e-mail covering every server; sent alerts are removed. */
+async function sendDailyReports(env) {
+  await run(env, "CREATE TABLE IF NOT EXISTS alert_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, sub TEXT, label TEXT, kind TEXT, text TEXT, at INTEGER, lines TEXT, people TEXT)");
+  const rows = await all(env, "SELECT * FROM alert_queue ORDER BY label, at");
+  if (!rows.length) return;
+  const byPerson = new Map();
+  for (const r of rows) {
+    let people = []; try { people = JSON.parse(r.people || "[]"); } catch { /* none */ }
+    for (const p of people) { if (!byPerson.has(p)) byPerson.set(p, []); byPerson.get(p).push(r); }
+  }
+  const day = new Date().toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" });
+  for (const [person, list] of byPerson) {
+    const blocks = list.filter((r) => BLOCK_KINDS.has(r.kind)), signins = list.filter((r) => !BLOCK_KINDS.has(r.kind));
+    try {
+      if (signins.length) await sendMail(env, [person], `SI Remote sign-in report — ${day}`, reportEmail("Sign-in report — last 24 hours", signins));
+      if (blocks.length) await sendMail(env, [person], `SI Remote block list — ${day}`, reportEmail("Block list — last 24 hours", blocks));
+    } catch (e) { console.error("daily report to", person, e && e.message); }
+  }
+  await run(env, "DELETE FROM alert_queue WHERE id <= ?", Math.max(...rows.map((r) => r.id)));
+}
+
+function reportEmail(title, list) {
+  const when = (ms) => new Date(ms).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const servers = new Map();
+  for (const r of list) { if (!servers.has(r.label)) servers.set(r.label, []); servers.get(r.label).push(r); }
+  const lines = (r) => { try { return JSON.parse(r.lines || "[]"); } catch { return []; } };
+  return mailShell(`
+    <h2 style="margin:0 0 12px;font-size:20px">${esc(title)}</h2>
+    ${[...servers].map(([label, rs]) => `<h3 style="margin:16px 0 6px;font-size:16px">${esc(label)}</h3>
+    <ul style="padding-left:18px;margin:0">${rs.map((r) => `<li style="margin:6px 0">${ALERT_KIND_LABEL[r.kind] ? `<span style="color:#5B5B57;font-size:11px;text-transform:uppercase;letter-spacing:.06em">${esc(ALERT_KIND_LABEL[r.kind])}</span><br>` : ""}${esc(r.text)} <span style="color:#5B5B57;font-size:12px">· ${esc(when(r.at))}</span>${lines(r).length ? `<ul style="padding-left:16px;margin:4px 0 0;font-size:13px">${lines(r).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}</li>`).join("")}</ul>`).join("")}
+    <p style="color:#5B5B57;font-size:12px;margin-top:16px">Sent every day at 9 pm. Details: SI Remote → Admin → the server → Security.</p>`);
 }
 
 function alertEmail(s, list) {
@@ -1434,6 +1720,8 @@ async function consoleApi(request, env, who, path, method, ctx = { via: "access"
   if (orgR) return orgR;
   const rel = await releaseRoutes(env, who, path, method, body);   // 2.4: program versions (super-admins)
   if (rel) return rel;
+  const fa = await foreignRoutes(env, who, path, method, body, ctx);   // 4.10: the account's addresses allowed abroad (super-admins)
+  if (fa) return fa;
 
   if (path === "/servers" && method === "GET") {
     await orgLink(env);
@@ -1441,8 +1729,11 @@ async function consoleApi(request, env, who, path, method, ctx = { via: "access"
     const rows = await visibleServers(env, who, superAdmin, only, onlyList);
     const pcs = await all(env, "SELECT sub, status, COUNT(*) AS n FROM devices GROUP BY sub, status");
     const adm = await all(env, "SELECT sub, COUNT(*) AS n FROM admins GROUP BY sub");
+    // 4.10: the ServerSetup version made current in Program versions, so the list can mark a server that is behind it
+    const latest = env.FILES ? await currentRelease(env, "server").catch(() => null) : null;
     return json(rows.map((s) => ({
       ...publicServer(s, superAdmin),
+      latestServer: latest ? latest.version : null,
       pcs: pcs.filter((p) => p.sub === s.sub && p.status === "active").reduce((a, p) => a + p.n, 0),
       blockedPcs: pcs.filter((p) => p.sub === s.sub && p.status === "blocked").reduce((a, p) => a + p.n, 0),
       admins: (adm.find((a) => a.sub === s.sub) || { n: 0 }).n,

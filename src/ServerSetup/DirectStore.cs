@@ -171,6 +171,7 @@ internal static class DirectStore
         public int Port { get; set; }
         public string CertFp { get; set; } = "";
         public string At { get; set; } = "";
+        public string? Addr { get; set; }   // 4.10: the address the PC connected from (so a sign-in through the direct link can be placed in a country)
     }
 
     static string ConnsPath => Path.Combine(Dir, "conns.json");
@@ -179,7 +180,7 @@ internal static class DirectStore
     const int MaxConns = 200;
 
     /// <summary>Remembers (ring of the last 200) which PC certificate carried the connection that uses this local port towards Remote Desktop. Never throws.</summary>
-    public static void AddConn(int localPort, string certFp)
+    public static void AddConn(int localPort, string certFp, string? addr = null)
     {
         if (localPort < 1 || localPort > 65535 || !IsFingerprint(certFp)) return;
         try
@@ -192,7 +193,7 @@ internal static class DirectStore
                     var old = ReadJson<List<ConnRecord>>(ConnsPath);
                     if (old != null) ConnRing.AddRange(old);
                 }
-                ConnRing.Add(new ConnRecord { Port = localPort, CertFp = certFp.ToLowerInvariant(), At = DateTimeOffset.Now.ToString("o") });
+                ConnRing.Add(new ConnRecord { Port = localPort, CertFp = certFp.ToLowerInvariant(), At = DateTimeOffset.Now.ToString("o"), Addr = string.IsNullOrEmpty(addr) || addr.Length > 45 ? null : addr });
                 if (ConnRing.Count > MaxConns) ConnRing.RemoveRange(0, ConnRing.Count - MaxConns);
                 WriteAtomic(ConnsPath, JsonSerializer.Serialize(ConnRing, Json));
             }

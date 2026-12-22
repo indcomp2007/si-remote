@@ -11,3 +11,11 @@ mobile/android/
 node_modules/
 obj/
 .wrangler/
+
+# Build output and logs (4.18)
+out/
+src/ServerSetup/bin/
+src/ClientSetup/bin/
+bin/
+build*.log
+graphify-out/

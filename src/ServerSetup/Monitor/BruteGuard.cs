@@ -11,12 +11,13 @@ internal sealed class BruteSettings
     public bool On { get; set; } = true;
     public int PauseAfter { get; set; } = 5;          // wrong passwords ...
     public int PauseWindowMin { get; set; } = 10;     // ... within these minutes pause the PC ...
-    public int PauseMin { get; set; } = 15;           // ... for this long
-    public int BlockAfter { get; set; } = 20;         // wrong passwords ...
-    public int BlockWindowMin { get; set; } = 1440;   // ... within these minutes block the PC until an administrator unblocks it
-    public bool LockAccount { get; set; } = true;     // also write the Windows lockout policy (threshold = BlockAfter, duration = PauseMin, window = PauseWindowMin)
+    public int PauseMin { get; set; } = 15;           // ... for this long (4.9: no longer used — nothing is paused or blocked for a time)
+    public int BlockAfter { get; set; } = 5;          // 4.9: wrong passwords for one Windows user ...
+    public int BlockWindowMin { get; set; } = 1440;   // ... within these minutes lock that user until an administrator unlocks it (the Windows lockout policy)
+    public bool LockAccount { get; set; } = true;     // write that Windows lockout policy (threshold = BlockAfter, window = BlockWindowMin, duration = until unlocked)
+    public int Rev { get; set; }                       // 4.9: settings older than 49 (or a file without it) get the 4.9 defaults once (see BruteGuard.Load)
     // 2.4: internet addresses only (never PCs or addresses inside the network)
-    public int PermAfter { get; set; } = 10;          // wrong passwords ... (0 = off)
+    public int PermAfter { get; set; } = 5;           // wrong passwords ... (0 = off). 4.10 (owner, 12 Dec 2026): 5 for addresses in India
     public int PermWindowMin { get; set; } = 1440;    // ... within these minutes block the address at the firewall with no end
     public bool UnknownOn { get; set; } = true;       // block an address permanently that tries user names that do not exist ...
     public int UnknownNames { get; set; } = 2;        // ... this many different names, or ...
@@ -58,6 +59,10 @@ internal sealed class BrutePcState
     public bool AdminBlocked { get; set; }                // 2.4: a PC blocked by an explicit action of the main administrator (the only way a PC is ever blocked)
     public string? KnownAlertAt { get; set; }             // 2.4: when the "known address, not blocked" alert was last written for this address (once an hour)
     public List<BruteUnknownTry> Unknown { get; set; } = new();   // 2.4: attempts with user names that do not exist (last 24 hours)
+    public List<string> Tried { get; set; } = new();      // 4.10: the user names tried from here (the last 10 different ones)
+    public string? LanAlertAt { get; set; }
+    public string? LastBlockError { get; set; }           // 4.14: why the firewall refused the last block (for the flood e-mail)
+    public string? RetryBlockAt { get; set; }             // 4.10: a permanent block the firewall refused is tried again after this time               // 4.10: when the "failed sign-ins from inside the network" alert was last raised (once a day)
 }
 
 internal sealed class BruteUserState
@@ -138,14 +143,13 @@ internal static class BruteGuard
 {
     const string FileName = "brute.json";
     const string MutexName = @"Global\SIRemote.Brute";
-    const int MaxPcs = 2000, MaxUsers = 2000, MaxNotices = 50, MaxFailures = 1000, MaxFirewall = 100, BlockHours = 24, MaxUnknown = 200, MaxSuccesses = 2000, MaxNamesShown = 5, MaxDigest = 3000, MaxExceptions = 500;
+    const int MaxPcs = 2000, MaxUsers = 2000, MaxNotices = 50, MaxFailures = 1000, MaxFirewall = 100, MaxUnknown = 200, MaxSuccesses = 2000, MaxNamesShown = 5, MaxDigest = 3000, MaxExceptions = 500;
     static readonly TimeSpan UnknownKeep = TimeSpan.FromHours(24), SuccessKeep = TimeSpan.FromDays(30), KnownAlertEvery = TimeSpan.FromHours(1);
     static readonly TimeSpan LinkNoteEvery = TimeSpan.FromMinutes(10);   // NoteLinkSuccess writes the file at most this often per address
     static readonly Dictionary<string, DateTime> linkNoted = new(StringComparer.Ordinal);   // address → when NoteLinkSuccess last wrote it (this process; under Gate)
     const string UnknownStatus = "0xc0000064";   // STATUS_NO_SUCH_USER
     const string Me = "SI Remote";
-    const string FromInternet = " These attempts reach the Remote Desktop port directly from the internet: close the port on the Security tab.";
-    const string Permanently = " It stays blocked at the firewall until you unblock it on the Security tab; the other servers of your account block it too.";
+    const string Permanently = " It stays blocked at the firewall until you unblock it on the Security tab.";   // 4.9: blocks are per server, not shared
     const string AddrPrefix = "addr:";
     static readonly object Gate = new();
     static Mutex? shared;
@@ -227,7 +231,12 @@ internal static class BruteGuard
         try { f = HardenStore.ReadJson<BruteFile>(FileName); }
         catch (Exception) { f = null; }
         f ??= new BruteFile();
-        f.Settings = Clean(f.Settings ?? new BruteSettings());
+        f.Settings ??= new BruteSettings();
+        // 4.9 (owner, 23 Nov 2026): India only; IP blocked after 10 wrong passwords or 3 tries with a missing/disabled name; user locked after 5; all until an admin unblocks
+        if (f.Settings.Rev < 49) f.Settings = new BruteSettings();   // Clean() stamps Rev 410
+        // 4.10 (owner, 12 Dec 2026): an address in India is blocked for good after 5 wrong user names or passwords (was 10); once, a higher setting comes down to 5
+        else if (f.Settings.Rev < 410 && (f.Settings.PermAfter <= 0 || f.Settings.PermAfter > 5)) f.Settings.PermAfter = 5;
+        f.Settings = Clean(f.Settings);
         f.Pcs = new Dictionary<string, BrutePcState>(f.Pcs ?? new Dictionary<string, BrutePcState>(), StringComparer.OrdinalIgnoreCase);
         f.Users = new Dictionary<string, BruteUserState>(f.Users ?? new Dictionary<string, BruteUserState>(), StringComparer.OrdinalIgnoreCase);
         f.Notices ??= new List<BruteNotice>();
@@ -331,8 +340,82 @@ internal static class BruteGuard
         if (!IsAddrKey(key)) return false;
         var addr = AddressOf(key);
         if (addr.Length == 0) return false;
-        return f.Exceptions.ContainsKey(addr) || SignedInLately(f, addr, now) || Offenders.IsAllowed(addr, allowFrom ?? AllowFrom());
+        // 4.9 (owner, 9 Dec 2026): a successful sign-in no longer protects an address (348 wrong passwords from one that had signed in were never blocked):
+        // only the list of allowed addresses (exceptions) or the port's allowed list does
+        // 4.10: an address outside India only when it is on the account's common list (ForeignAllow); the per-server lists count for India only
+        return SparedBy(f, addr, allowFrom ?? AllowFrom());
     }
+
+    /// <summary>4.10: whether an address is never blocked automatically, given the file and the port's allowed list (see <see cref="Spared"/>).</summary>
+    static bool SparedBy(BruteFile f, string addr, List<string> allowFrom)
+    {
+        if (Firewall.IsLan(addr)) return true;   // 4.10: inside a network or this computer: never blocked by any automatic rule
+        if (ForeignAllow.Contains(addr)) return true;
+        var local = f.Exceptions.ContainsKey(addr) || Offenders.IsAllowed(addr, allowFrom);
+        if (!local) return false;
+        return !ForeignAllow.Known || HomeCountry.IsForeign(addr) != true;   // a per-server entry no longer lets an address outside India through
+    }
+
+    /// <summary>
+    /// 4.10: true for an address no automatic rule may block: inside a network or this computer, on the account's common list of allowed foreign addresses,
+    /// or (in India, or while the service has not sent the common list yet) on this server's allowed addresses or the port's allowed list. Both processes.
+    /// </summary>
+    public static bool Spared(string? addr)
+    {
+        var raw = (addr ?? "").Trim();
+        if (raw.Length == 0) return false;
+        if (Firewall.IsLan(raw)) return true;
+        try { return SparedBy(Current(), Offenders.Address(raw) ?? raw, AllowFrom()); }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>4.10 (12 Dec 2026): why an address is never blocked automatically, in words for the flood e-mail; null when it may be blocked.</summary>
+    public static string? WhyNotBlocked(string? addr)
+    {
+        var raw = (addr ?? "").Trim();
+        if (raw.Length == 0) return null;
+        if (Firewall.IsLan(raw)) return "it is inside the network (a router that forwards Remote Desktop from the internet makes attacks look like they come from it)";
+        try
+        {
+            var a = Offenders.Address(raw) ?? raw;
+            if (ForeignAllow.Contains(a)) return "it is on the account's list of addresses allowed abroad (or it is one of your servers)";
+            if (!SparedBy(Current(), a, AllowFrom())) return null;
+            return Current().Exceptions.ContainsKey(a) ? "an admin unblocked it by hand, so it is never blocked automatically (Security tab → allowed addresses)" : "it is on the Remote Desktop port's list of allowed addresses";
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>
+    /// 4.14 (TSTALLY, 13 Dec 2026: Korean addresses were reported "below the limit (5 wrong tries in India)"): what the rules see for one address that is
+    /// not blocked yet: the failures recorded for it, where it is (India / abroad / cannot be told) and what stops the block. For the flood e-mail.
+    /// </summary>
+    public static string Diagnose(string addr)
+    {
+        try
+        {
+            var f = Current();
+            var s = f.Settings;
+            if (!s.On) return "the wrong-password guard is switched OFF on this server, so nothing is counted or blocked";
+            var now = DateTimeOffset.Now;
+            f.Pcs.TryGetValue(AddrPrefix + addr, out var p);
+            var n = p is null ? 0 : p.Failures.Count(t => Parse(t, out var at) && now - at <= TimeSpan.FromMinutes(s.PermWindowMin));
+            var foreign = HomeCountry.IsForeign(addr);
+            var where = foreign == true ? "outside India" : foreign == false ? "in India" : "country unknown (India's address list is not available)";
+            var bits = new List<string> { $"{n} wrong {(n == 1 ? "try" : "tries")} recorded", where };
+            if (p is not null && Parse(p.RetryBlockAt, out var retry) && retry > now)
+                bits.Add($"the firewall REFUSED the block ({(p.LastBlockError ?? "no reason given")}); tried again at {retry:HH:mm}");
+            else if (foreign == true && !s.ForeignBlock) bits.Add("\"block outside India at the first try\" is switched OFF");
+            else if (p is not null && p.Permanent) bits.Add("marked blocked here but missing from the list of blocked addresses: blocked again within a minute" + (p.LastBlockError is { Length: > 0 } le ? $" (last refusal: {le})" : ""));
+            else if (KnownGood(f, AddrPrefix + addr, now, AllowFrom())) bits.Add("on an allowed list, so never blocked automatically");
+            else if (foreign == true || (s.PermAfter > 0 && n >= s.PermAfter)) bits.Add("due to be blocked at the next pass" + (p?.LastBlockError is { Length: > 0 } le2 ? $" (the last attempt was refused: {le2})" : ""));
+            else bits.Add(s.PermAfter > 0 ? $"blocked at {s.PermAfter}" : "the limit is switched off");
+            return string.Join(", ", bits);
+        }
+        catch (Exception) { return ""; }
+    }
+
+    /// <summary>4.10: the addresses on this server's list of allowed addresses (for the one-time hand-over of foreign entries to the common list).</summary>
+    public static List<string> ExceptionAddresses() => Current().Exceptions.Keys.ToList();
 
     /// <summary>
     /// Whether this entry refuses sign-ins right now: a PC only when the main administrator blocked it; an address when it is blocked and not known-good.
@@ -365,7 +448,7 @@ internal static class BruteGuard
         PauseAfter = Math.Clamp(s.PauseAfter, 1, 100),
         PauseWindowMin = Math.Clamp(s.PauseWindowMin, 1, 1440),
         PauseMin = Math.Clamp(s.PauseMin, 1, 1440),
-        BlockAfter = Math.Clamp(s.BlockAfter, 1, 1000),
+        BlockAfter = Math.Clamp(s.BlockAfter, 1, 999),
         BlockWindowMin = Math.Clamp(s.BlockWindowMin, 1, 10080),
         LockAccount = s.LockAccount,
         PermAfter = Math.Clamp(s.PermAfter, 0, 1000),
@@ -374,6 +457,7 @@ internal static class BruteGuard
         UnknownNames = Math.Clamp(s.UnknownNames, 1, 20),
         UnknownTries = Math.Clamp(s.UnknownTries, 1, 100),
         ForeignBlock = s.ForeignBlock,
+        Rev = 410,
     };
 
     public static BruteSettings ReadSettings() => Current().Settings;
@@ -384,9 +468,8 @@ internal static class BruteGuard
         if (s.PauseAfter is < 1 or > 100) return "Pause after 1 to 100 wrong passwords.";
         if (s.PauseWindowMin is < 1 or > 1440) return "Count wrong passwords over 1 to 1440 minutes.";
         if (s.PauseMin is < 1 or > 1440) return "Pause for 1 to 1440 minutes.";
-        if (s.BlockAfter is < 1 or > 1000) return "Block after 1 to 1000 wrong passwords.";
-        if (s.BlockWindowMin is < 1 or > 10080) return "Count wrong passwords for the block over 1 to 10080 minutes.";
-        if (s.BlockAfter < s.PauseAfter) return "The number for the block must not be smaller than the number for the pause.";
+        if (s.BlockAfter is < 1 or > 999) return "Lock a Windows user after 1 to 999 wrong passwords.";
+        if (s.BlockWindowMin is < 1 or > 10080) return "Count a user's wrong passwords over 1 to 10080 minutes.";
         if (s.PermAfter is < 0 or > 1000) return "Block an address permanently after 1 to 1000 wrong passwords, or 0 for never.";
         if (s.PermWindowMin is < 1 or > 10080) return "Count wrong passwords for the permanent block over 1 to 10080 minutes.";
         if (s.UnknownNames is < 1 or > 20) return "Block after 1 to 20 different user names that do not exist.";
@@ -414,6 +497,7 @@ internal static class BruteGuard
         ["unknownNames"] = s.UnknownNames,
         ["unknownTries"] = s.UnknownTries,
         ["foreignBlock"] = s.ForeignBlock,
+        ["rev"] = s.Rev,   // 4.9: the admin window shows the 4.9 rules (no pause, user lock until unlocked)
         ["homeCountry"] = HomeCountry.Name,
         ["homeListReady"] = HomeCountry.Ready,
     };
@@ -595,6 +679,13 @@ internal static class BruteGuard
                 return (true, true);
             }
             p.Failures.Add(stamp);
+            if (shortUser.Length > 0)
+            {
+                p.Tried ??= new List<string>();
+                p.Tried.RemoveAll(x => string.Equals(x, shortUser, StringComparison.OrdinalIgnoreCase));
+                p.Tried.Add(shortUser);
+                if (p.Tried.Count > 10) p.Tried.RemoveRange(0, p.Tried.Count - 10);
+            }
             if (unknownUser && PublicAddress(key) is not null)
             {
                 var when = time is { } given && given <= now && now - given <= UnknownKeep ? given : now;
@@ -614,7 +705,6 @@ internal static class BruteGuard
             var s = f.Settings;
             if (isAddr && AddressOf(key).Length == 0) return (true, true);   // a tunnel PC without an id: counted, never paused (one shared key must not pause everyone)
             if (p.AdminBlocked) return (true, true);                           // already blocked by the administrator: nothing more to decide
-            var publicAddr = PublicAddress(key);   // an internet address at the Remote Desktop port: the firewall blocks it too (monitor only)
 
             // 2.4: a known-good address (signed in within 30 days, or on the allowed list) is never paused, blocked or written to the firewall: an alert only
             if (isAddr && KnownGood(f, key, now, allowFrom))
@@ -623,43 +713,15 @@ internal static class BruteGuard
                 if (inWindow >= s.PauseAfter && !(Parse(p.KnownAlertAt, out var lastAlert) && now - lastAlert < KnownAlertEvery))
                 {
                     p.KnownAlertAt = stamp;
-                    var why = SignedInLately(f, AddressOf(key), now) ? "this address signed in successfully recently" : "this address is on the allowed list of the Remote Desktop port";
+                    var why = ForeignAllow.Contains(AddressOf(key)) ? "this address is on the account's list of addresses allowed abroad"
+                        : f.Exceptions.ContainsKey(AddressOf(key)) ? "this address is on your list of allowed addresses" : "this address is on the allowed list of the Remote Desktop port";
                     f.Notices.Add(new BruteNotice { At = stamp, Text = $"{Label(key, p)}: {inWindow} wrong passwords in {s.PauseWindowMin} minutes — {why}, so it was not blocked." });
                     Log.Write($"wrong passwords: {Label(key, p)}: {inWindow} wrong passwords in {s.PauseWindowMin} minutes, not blocked ({why})");
                 }
                 return (true, true);
             }
 
-            // a block by the count alone: addresses only (a PC is blocked solely by the main administrator)
-            if (isAddr)
-            {
-                var inBlock = p.Failures.Count(t => Parse(t, out var at) && now - at <= TimeSpan.FromMinutes(s.BlockWindowMin));
-                if (!p.Blocked && inBlock >= s.BlockAfter)
-                {
-                    p.Blocked = true;
-                    p.BlockedUntil = null;
-                    p.BlockedAt = stamp;
-                    p.PausedUntil = null;
-                    f.Notices.Add(new BruteNotice { At = stamp, Text = $"{Label(key, p)} blocked after {inBlock} wrong passwords" + (shortUser.Length > 0 ? $" for user {shortUser}" : "") + ". It stays blocked until you unblock it on the Security tab." + (publicAddr is not null ? FromInternet : "") });
-                    Log.Write($"wrong passwords: {Label(key, p)} blocked after {inBlock} wrong passwords");
-                    if (publicAddr is not null) QueueFirewall(f, publicAddr, BlockHours * 60, $"Wrong passwords at the Remote Desktop port: blocked for {BlockHours} hours", stamp);
-                    return (true, true);
-                }
-            }
-            var pausedNow = Parse(p.PausedUntil, out var until) && until > now;
-            if (!p.Blocked && !pausedNow)
-            {
-                Parse(p.LastPause, out var lastPause);
-                var inPause = p.Failures.Count(t => Parse(t, out var at) && now - at <= TimeSpan.FromMinutes(s.PauseWindowMin) && (p.LastPause is null || at > lastPause));
-                if (inPause >= s.PauseAfter)
-                {
-                    p.PausedUntil = now.AddMinutes(s.PauseMin).ToString("o");
-                    p.LastPause = stamp;
-                    f.Notices.Add(new BruteNotice { At = stamp, Text = $"{Label(key, p)} paused for {s.PauseMin} minutes after {inPause} wrong passwords" + (shortUser.Length > 0 ? $" for user {shortUser}" : "") + "." + (publicAddr is not null ? FromInternet : "") });
-                    Log.Write($"wrong passwords: {Label(key, p)} paused for {s.PauseMin} minutes after {inPause} wrong passwords");
-                    if (publicAddr is not null) QueueFirewall(f, publicAddr, s.PauseMin, $"Wrong passwords at the Remote Desktop port: paused for {s.PauseMin} minutes", stamp);
-                }
-            }
+            // 4.9: nothing is paused or blocked for a time any more: an address is blocked for good by ApplyPermanent, a person by the Windows lockout policy
             return (true, true);
         }, false);
     }
@@ -704,7 +766,20 @@ internal static class BruteGuard
                 var permanent = a.Minutes <= 0;
                 var (ok, message) = BadIps.Add(ctx, a.Addr, permanent ? null : a.Minutes, Me, a.Reason);
                 var how = permanent ? "until you unblock it" : "for " + (a.Minutes >= 60 ? a.Minutes / 60 + " hours" : a.Minutes + " minutes");
-                if (ok) ctx.Enforcer.Event(Me, "Wrong passwords", "Blocked", $"{a.Addr} is blocked at the Remote Desktop port {how} after wrong passwords.");
+                if (ok) ctx.Enforcer.Event(Me, "Wrong passwords", "Blocked", $"{a.Addr} is blocked (every port) {how} after wrong passwords.");
+                else if (permanent)
+                {
+                    // 4.10 (12 Dec 2026): a refused block used to leave the address marked "blocked permanently" for good, so it was never tried again
+                    var addr = a.Addr;
+                    Transact(f =>
+                    {
+                        if (!f.Pcs.TryGetValue(AddrPrefix + addr, out var p)) return (false, false);
+                        p.Permanent = false; p.Blocked = false;
+                        p.RetryBlockAt = DateTimeOffset.Now.AddMinutes(10).ToString("o");
+                        p.LastBlockError = Offenders.Clean(message, 160);
+                        return (true, true);
+                    }, false);
+                }
                 Log.Write($"wrong passwords: firewall block of {a.Addr} ({(permanent ? "no end" : a.Minutes + " min")}): {(ok ? "done" : message)}");
             }
             catch (Exception e) { Log.Write($"wrong passwords: firewall block of {a.Addr} failed ({e.GetType().Name})"); }
@@ -719,9 +794,25 @@ internal static class BruteGuard
     /// allowed list of the Remote Desktop port, and one that signed in successfully within 30 days (the normal pause and block still apply to those).
     /// The firewall action is queued like any other and carried out by <see cref="ApplyFirewall"/>. Never throws.
     /// </summary>
+    static DateTime lastHeal = DateTime.MinValue;
+
     static void ApplyPermanent(MonitorContext ctx)
     {
         var allowFrom = AllowFrom();
+        // 4.15 (TSTALLY, 13 Dec 2026: addresses with 1,000 wrong passwords stayed unblocked): an address marked "blocked permanently" here but no longer in
+        // the list of blocked addresses (the list used to keep only the newest 3,000, dropping the oldest without telling this file) is blocked again.
+        // Once a minute; an address unblocked by hand is an exception and never comes back this way.
+        HashSet<string>? inList = null;
+        if (DateTime.UtcNow - lastHeal >= TimeSpan.FromMinutes(1))
+        {
+            lastHeal = DateTime.UtcNow;
+            try
+            {
+                var rows = BadIps.Rows();
+                if (rows.Count < Firewall.MaxBlocked - 100) inList = new HashSet<string>(rows.Select(r => r.Addr), StringComparer.Ordinal);
+            }
+            catch (Exception) { inList = null; }
+        }
         Transact(f =>
         {
             var s = f.Settings;
@@ -729,9 +820,21 @@ internal static class BruteGuard
             var now = DateTimeOffset.Now;
             var stamp = now.ToString("o");
             var changed = false;
+            var healed = 0;
             foreach (var (key, p) in f.Pcs)
             {
-                if (p.Permanent) continue;
+                if (p.Permanent)
+                {
+                    if (inList is null || healed >= 50) continue;
+                    var a = PublicAddress(key);
+                    if (a is null || inList.Contains(a) || f.Firewall.Any(x => x.Addr == a) || KnownGood(f, key, now, allowFrom)) continue;
+                    healed++;
+                    Log.Write($"wrong passwords: {a} is marked blocked but is not in the list of blocked addresses: blocking it again");
+                    QueueFirewall(f, a, 0, "Wrong passwords: blocked again (it had dropped out of the list of blocked addresses)", stamp);
+                    changed = true;
+                    continue;
+                }
+                if (Parse(p.RetryBlockAt, out var retry) && retry > now) continue;   // 4.10: the firewall refused it lately
                 var addr = PublicAddress(key);
                 if (addr is null) continue;
                 if (KnownGood(f, key, now, allowFrom)) continue;   // 2.4: never blocked at all
@@ -762,8 +865,8 @@ internal static class BruteGuard
                     if (names.Count >= s.UnknownNames || recent.Count >= s.UnknownTries)
                     {
                         var shown = names.Count > MaxNamesShown ? string.Join(", ", names.Take(MaxNamesShown)) + ", …" : string.Join(", ", names);
-                        text = $"blocked permanently after {recent.Count} {(recent.Count == 1 ? "attempt" : "attempts")} with user names that do not exist" + (shown.Length > 0 ? $" ({shown})" : "");
-                        reason = $"User names that do not exist at the Remote Desktop port: {recent.Count} {(recent.Count == 1 ? "attempt" : "attempts")}" + (shown.Length > 0 ? $" ({shown})" : "") + ", blocked permanently";
+                        text = $"blocked permanently after {recent.Count} {(recent.Count == 1 ? "attempt" : "attempts")} with user names that do not exist or are disabled" + (shown.Length > 0 ? $" ({shown})" : "");
+                        reason = $"User names that do not exist or are disabled, at the Remote Desktop port: {recent.Count} {(recent.Count == 1 ? "attempt" : "attempts")}" + (shown.Length > 0 ? $" ({shown})" : "") + ", blocked permanently";
                     }
                 }
                 if (text is null) continue;
@@ -781,6 +884,77 @@ internal static class BruteGuard
         }, false);
     }
 
+    const int LanAlertAfter = 5;
+
+    /// <summary>
+    /// 4.10 (owner, 12 Dec 2026): an address inside the network is never blocked, but 5 or more failed sign-ins from one such address within 24 hours
+    /// e-mail the admins at once (alert "lan-attempts", sent immediately by the service): it can be malware or ransomware on an office PC trying passwords,
+    /// or an old password saved in a program or backup job. At most once a day per address. Monitor only; never throws.
+    /// </summary>
+    static void LanWatch(MonitorContext ctx)
+    {
+        try
+        {
+            LanBlock.Sync();
+            var allowFrom = AllowFrom();
+            // first pass, under the file lock: who reached 5 failed sign-ins in 24 hours (the firewall is written outside the lock)
+            var hits = Transact(f =>
+            {
+                var list = new List<(string Addr, string Name, List<string> Names, int Count, bool AlertDue)>();
+                if (!f.Settings.On) return (false, list);
+                var now = DateTimeOffset.Now;
+                foreach (var (key, p) in f.Pcs)
+                {
+                    if (!IsAddrKey(key)) continue;
+                    var a = AddressOf(key);
+                    if (a.Length == 0 || !Firewall.IsLan(a) || a is "127.0.0.1" or "::1") continue;
+                    var n = p.Failures.Count(t => Parse(t, out var at) && now - at <= TimeSpan.FromHours(24));
+                    if (n < LanAlertAfter) continue;
+                    var due = !(Parse(p.LanAlertAt, out var last) && now - last < TimeSpan.FromHours(24));
+                    var names = (p.Tried ?? new List<string>()).AsEnumerable().Reverse().ToList();
+                    if (names.Count == 0 && p.LastUser.Length > 0) names.Add(p.LastUser);
+                    list.Add((a, p.Name, names, n, due));
+                }
+                return (false, list);
+            }, new List<(string Addr, string Name, List<string> Names, int Count, bool AlertDue)>());
+            foreach (var h in hits)
+            {
+                var pc = h.Addr + (h.Name.Length > 0 ? " (" + h.Name + ")" : "");
+                var tried = h.Names.Count > 0 ? $" (user names tried: {string.Join(", ", h.Names)})" : "";
+                const string why = " This can be malware or ransomware on that PC trying passwords, or an old password saved in a program, mapped drive, service or backup job. Check that PC now.";
+                string? text = null;
+                var never = LanBlock.NeverBlock(h.Addr, allowFrom);
+                if (never is null && !LanBlock.IsBlocked(h.Addr))
+                {
+                    var (ok, msg) = LanBlock.Add(h.Addr, h.Name, string.Join(", ", h.Names), h.Count);
+                    text = ok
+                        ? $"{pc}, a computer inside your office network, made {h.Count} failed sign-ins in the last 24 hours{tried}. It is now BLOCKED on this server for every connection (Remote Desktop, file sharing and everything else) until an admin unblocks it on the Security tab (Blocked office PCs → Unblock).{why}"
+                        : $"{pc}, a computer inside your office network, made {h.Count} failed sign-ins in the last 24 hours{tried}. It could NOT be blocked: {msg}{why}";
+                }
+                else if (never is not null && h.AlertDue)
+                    text = $"{pc}, inside your office network, made {h.Count} failed sign-ins in the last 24 hours{tried}. It was not blocked because {never}.{why}";
+                if (text is null) continue;
+                var addr = h.Addr;
+                Transact(f => { if (f.Pcs.TryGetValue(AddrPrefix + addr, out var p)) p.LanAlertAt = DateTimeOffset.Now.ToString("o"); return (true, true); }, false);
+                ctx.Alerts.Raise("lan-attempts", text, TimeSpan.FromHours(24));
+                ctx.Enforcer.Event(Me, "Failed sign-ins", "Office PC", text);
+                Log.Write("wrong passwords: " + text);
+            }
+        }
+        catch (Exception e) { Log.Write($"wrong passwords: the check of addresses inside the network failed ({e.GetType().Name})"); }
+    }
+
+    /// <summary>4.10: forgets the failed sign-ins of an address (an office PC an admin unblocked), so only 5 new ones block it again.</summary>
+    public static void ForgetAddress(string addr)
+    {
+        Transact(f =>
+        {
+            if (!f.Pcs.TryGetValue(AddrPrefix + addr, out var p)) return (false, false);
+            p.Failures.Clear(); p.Unknown.Clear(); p.LanAlertAt = null;
+            return (true, true);
+        }, false);
+    }
+
     /// <summary>The different user names that do not exist, the most recent first (case does not matter), at most 20.</summary>
     static List<string> DistinctNames(IEnumerable<BruteUnknownTry> tries)
     {
@@ -794,9 +968,6 @@ internal static class BruteGuard
         }
         return names;
     }
-
-    static bool SignedInLately(BruteFile f, string addr, DateTimeOffset now) =>
-        f.Successes.TryGetValue(addr, out var last) && Parse(last, out var at) && now - at <= SuccessKeep;
 
     /// <summary>
     /// 2.4: lifts the pause, the block and the firewall block of every address that is known-good now (it signed in successfully within 30 days, or is
@@ -1036,24 +1207,91 @@ internal static class BruteGuard
         _ = Task.Run(() => MonitorLoop(ctx, stop));
     }
 
+    // 4.13 (owner, 13 Dec 2026: "blocked IPs implemented in the firewall as soon as detected"): the Security log (4624/4625) and the Remote Desktop log
+    // (RdpCoreTS 131/140) are watched; each new event wakes a fast pass (sign-ins judged, firewall written) within about a second. Fast passes run at most
+    // once a second, so a flood cannot make the server rewrite its rules hundreds of times a minute. The full pass still runs every 30 seconds.
+    static readonly SemaphoreSlim eventWake = new(0, 1);
+    static readonly List<EventLogWatcher> watchers = new();
+
+    static void WatchLogs()
+    {
+        void Watch(string log, string query)
+        {
+            try
+            {
+                var w = new EventLogWatcher(new EventLogQuery(log, PathType.LogName, query));
+                w.EventRecordWritten += (_, e) => { try { e.EventRecord?.Dispose(); } catch { } WakeFast(); };
+                w.Enabled = true;
+                watchers.Add(w);
+            }
+            catch (Exception e) { Log.Write($"wrong passwords: cannot watch {log} ({e.GetType().Name}); the 30-second pass still runs"); }
+        }
+        Watch("Security", "*[System[(EventID=4624 or EventID=4625)]]");
+        Watch(FloodTrace.LogName, "*[System[(EventID=131 or EventID=140)]]");
+    }
+
+    /// <summary>4.13: something to judge now (a sign-in event, a block to write).</summary>
+    public static void WakeFast()
+    {
+        try { if (eventWake.CurrentCount == 0) eventWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    static void FastPass(MonitorContext ctx)
+    {
+        ScanSuccessfulSignIns();
+        ReleaseKnownGood(ctx);
+        ForeignGuard.Check(ctx);
+        ScanFailedSignIns();
+        FloodTrace.Tick(ctx);
+        ApplyPermanent(ctx);
+        ApplyFirewall(ctx);
+    }
+
     static async Task MonitorLoop(MonitorContext ctx, CancellationToken stop)
     {
         try { await Task.Delay(TimeSpan.FromSeconds(25), stop); } catch (OperationCanceledException) { return; }
+        WatchLogs();
         var lastLockout = DateTime.MinValue;
+        var nextFull = DateTime.UtcNow;
         while (!stop.IsCancellationRequested)
         {
+            if (DateTime.UtcNow < nextFull)
+            {
+                // between full passes: a fast pass per burst of events, at most once a second
+                try
+                {
+                    var wait = nextFull - DateTime.UtcNow;
+                    if (wait > TimeSpan.Zero && await eventWake.WaitAsync(wait, stop))
+                    {
+                        await Task.Delay(1000, stop);   // gathers the burst
+                        try { FastPass(ctx); } catch (Exception e) { Log.Write($"wrong passwords (fast): {e.GetType().Name}: {e.Message}"); }
+                        continue;
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+            }
+            nextFull = DateTime.UtcNow.AddSeconds(30);
             try
             {
                 // 2.4: first who signed in from the internet lately (the first pass looks 30 days back), so that every decision in this pass knows the
                 // known-good addresses; then any block such an address still holds is lifted; only then are wrong passwords counted and judged
                 ScanSuccessfulSignIns();
                 ReleaseKnownGood(ctx);
+                ForeignGuard.Check(ctx);   // 4.10: a successful sign-in from outside India (not on the account's list): blocked, signed out, e-mailed at once
                 ScanFailedSignIns();
+                FloodTrace.Tick(ctx);      // 4.10: failures without an address are traced in the Remote Desktop logs and counted; floods e-mailed with the action
                 ApplyPermanent(ctx);       // 2.4: internet addresses blocked with no end
+                SharedBlocks.Sync();       // 4.13: the "blocked on other servers" rule (cheap when unchanged)
+                FirewallOn.Tick(ctx);      // 4.13: the 10-minute safety net after Windows Firewall was turned on
+                LanWatch(ctx);             // 4.10: 5 failed sign-ins from one address inside the network: blocked (all ports) and an e-mail at once
                 foreach (var n in DrainNotices()) ctx.Alerts.Raise("brute", n.Text, TimeSpan.FromMinutes(1));   // 2.9: these go into the daily e-mail (AlertQueue → DigestAdd)
                 _ = HomeCountry.EnsureAsync(stop);   // 2.9: the list of India's addresses (once a week)
                 DigestTick(ctx);                      // 2.9: one e-mail a day about sign-in attempts
                 ApplyFirewall(ctx);    // the firewall is written here, in the monitor, and nowhere else
+                ApplyIndiaOnly(ctx);   // 4.9
+                BadIps.MakePermanent(ctx);   // 4.9: a timed block SI Remote made (before this version) stays until an admin unblocks it
+                UserGuard.Check(ctx);        // 4.9: Windows users made outside SI Remote are disabled
+                UserGuard.CheckAdmins(ctx);  // 4.10: members added to Administrators outside SI Remote are taken out again
                 CheckExposure(ctx);
                 if ((DateTime.UtcNow - lastLockout).TotalMinutes >= 10)
                 {
@@ -1062,8 +1300,42 @@ internal static class BruteGuard
                 }
             }
             catch (Exception e) { Log.Write($"wrong passwords: {e.GetType().Name}: {e.Message}"); }
-            try { await Task.Delay(TimeSpan.FromSeconds(30), stop); } catch (OperationCanceledException) { break; }
         }
+        foreach (var w in watchers) try { w.Enabled = false; w.Dispose(); } catch { }
+    }
+
+    // ───────── 4.9: India only ─────────
+
+    /// <summary>4.9: true while addresses outside India are kept away (the switch on the Wrong passwords card; on by default). Both processes.</summary>
+    public static bool IndiaOnly { get { var s = Current().Settings; return s.On && s.ForeignBlock; } }
+
+    /// <summary>
+    /// An address outside India that may still connect. 4.10: only the account's common list (ForeignAllow); until the service has sent that list once,
+    /// the 4.9 rule (this server's allowed addresses or the port's allowed list). Both processes.
+    /// </summary>
+    public static bool ForeignAllowed(string addr)
+    {
+        if (ForeignAllow.Contains(addr)) return true;
+        if (ForeignAllow.Known) return false;
+        return Current().Exceptions.ContainsKey(addr) || Offenders.IsAllowed(addr, AllowFrom());
+    }
+
+    static string lastIndiaMessage = "";
+
+    /// <summary>4.9: keeps the firewall rule that shuts every address outside India (except the allowed ones) out of the Remote Desktop port. Monitor only.</summary>
+    static void ApplyIndiaOnly(MonitorContext ctx)
+    {
+        List<(uint Start, uint End)>? allowed = null;   // null = no rule (switched off, or India's list is not there yet: never shut India out by mistake)
+        if (IndiaOnly && HomeCountry.Ready)
+        {
+            allowed = HomeCountry.Ranges();
+            allowed.AddRange(ForeignAllow.Ranges());   // 4.10: the account's common list (the servers' own addresses included)
+            if (!ForeignAllow.Known)                   // 4.10: per-server entries let foreign addresses through only until the service sends the common list
+                foreach (var a in Current().Exceptions.Keys)
+                    if (Firewall.ParseV4(a) is { } r) allowed.Add(r);
+        }
+        var (_, message) = Firewall.ApplyForeign(allowed, ctx.Enforcer.Snapshot().Port, !ForeignAllow.Known);
+        if (message != lastIndiaMessage) { lastIndiaMessage = message; Log.Write("india only: " + message); }
     }
 
     // ───────── 2.9: exceptions and the daily e-mail ─────────
@@ -1083,6 +1355,23 @@ internal static class BruteGuard
         var done = Transact(f => { var r = f.Exceptions.Remove(a); return (r, r); }, false);
         if (done) Log.Write($"wrong passwords: exception for {a} removed by {who}");
         return done;
+    }
+
+    /// <summary>
+    /// 4.13: whether the wrong passwords from an internet address look like an attack rather than a real user mistyping: 3 or more different user names,
+    /// or 20 or more wrong passwords within an hour (a flood). Used to share a "wrong passwords" block with the other servers in "attackers only" mode.
+    /// </summary>
+    public static bool LooksLikeAttack(string addr)
+    {
+        try
+        {
+            var f = Current();
+            if (!f.Pcs.TryGetValue(AddrPrefix + addr, out var p)) return false;
+            if (p.Tried.Distinct(StringComparer.OrdinalIgnoreCase).Count() >= 3) return true;
+            var now = DateTimeOffset.Now;
+            return p.Failures.Count(t => Parse(t, out var at) && now - at <= TimeSpan.FromHours(1)) >= 20;
+        }
+        catch (Exception) { return false; }
     }
 
     public static bool IsException(string addr) { var a = Offenders.Address(addr) ?? addr; return Current().Exceptions.ContainsKey(a); }
@@ -1174,11 +1463,26 @@ internal static class BruteGuard
                         if (user.Length == 0 || user == "-" || user.EndsWith("$", StringComparison.Ordinal)) continue;
                         data.TryGetValue("IpAddress", out var ip);
                         ip = (ip ?? "").Trim();
-                        if (ip.Length == 0 || ip == "-") continue;
                         data.TryGetValue("WorkstationName", out var station);
                         var when = r.TimeCreated ?? DateTime.Now;
                         data.TryGetValue("SubStatus", out var sub);
                         data.TryGetValue("Status", out var status);
+                        if (ip.Length == 0 || ip == "-")
+                        {
+                            // 4.10: no address (NLA floods): FloodTrace looks for it in the Remote Desktop logs and counts it for that address
+                            data.TryGetValue("ProcessName", out var process);
+                            data.TryGetValue("LogonType", out var ltype);
+                            data.TryGetValue("AuthenticationPackageName", out var pkg);
+                            if (IsWrongPassword(sub) || IsWrongPassword(status) || IsUnknownUser(sub) || IsUnknownUser(status))
+                                FloodTrace.NoteNoIp(when, user, IsUnknownUser(sub) || IsUnknownUser(status), process, ltype, pkg, station);
+                            continue;
+                        }
+                        if (ip != "127.0.0.1" && ip != "::1")
+                        {
+                            data.TryGetValue("LogonType", out var lt);
+                            data.TryGetValue("ProcessName", out var pn);
+                            FloodTrace.NoteWithIp(when, ip, lt, pn, station);   // 4.12: how the failures arrive, for the flood e-mail
+                        }
                         if (ip == "127.0.0.1" || ip == "::1")
                         {
                             // 2.4: like the pre-check, only a wrong password, a wrong name or a locked account counts against a PC (not a disabled or
@@ -1213,7 +1517,7 @@ internal static class BruteGuard
     }
 
     /// <summary>True for the NTSTATUS "no such user" (0xC0000064) as the event writes it (hex text, any case, with or without leading zeros).</summary>
-    static bool IsUnknownUser(string? status) => Ntstatus(status) == UnknownStatus.Substring(2);
+    static bool IsUnknownUser(string? status) => Ntstatus(status) is var n && (n == UnknownStatus.Substring(2) || n == "c0000072");   // 4.9: a disabled account (0xC0000072) counts like one that does not exist
 
     /// <summary>
     /// 2.4: true when the status of event 4625 means a guess: a wrong password (0xC000006A), a user name that does not exist (0xC0000064), the general
@@ -1333,9 +1637,10 @@ internal static class BruteGuard
             var want = f.Settings.On && f.Settings.LockAccount;
             if (want)
             {
+                // 4.9: locked until an administrator unlocks the account (Windows users page → Unlock); TIMEQ_FOREVER also lifts the window ≤ duration limit
                 var threshold = (uint)f.Settings.BlockAfter;
-                var duration = (uint)f.Settings.PauseMin * 60u;
-                var window = (uint)Math.Min(f.Settings.PauseWindowMin, f.Settings.PauseMin) * 60u;   // Windows refuses a window longer than the duration
+                const uint duration = 0xFFFFFFFFu;
+                var window = (uint)f.Settings.BlockWindowMin * 60u;
                 var rc = PasswordPolicy.ReadLockout(out var curDuration, out var curWindow, out var curThreshold);
                 if (rc != 0) { Log.Write($"wrong passwords: the Windows lockout policy could not be read ({rc})"); return; }
                 var l = f.Lockout;
@@ -1349,7 +1654,7 @@ internal static class BruteGuard
                 remembered.Duration = duration;
                 remembered.Window = window;
                 Transact(x => { x.Lockout = remembered; return (true, true); }, false);
-                Log.Write($"wrong passwords: Windows locks an account after {threshold} wrong passwords for {duration / 60} minutes (the earlier policy is remembered)");
+                Log.Write($"wrong passwords: Windows locks an account after {threshold} wrong passwords within {window / 60} minutes, until an administrator unlocks it (the earlier policy is remembered)");
             }
             else RevertLockout();
         }

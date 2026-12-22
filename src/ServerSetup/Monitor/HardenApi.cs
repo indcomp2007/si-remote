@@ -131,7 +131,8 @@ internal static class BadIps
     }
 
     /// <summary>Blocks one address. Returns (true, sentence) or (false, a sentence that says what to do).</summary>
-    public static (bool Ok, string Message) Add(MonitorContext ctx, string? text, int? minutes, string who, string reason, string? ignoreUser = null, string? from = null)
+    /// <summary>4.10: <paramref name="foreign"/> = a successful sign-in from outside India: blocked even while that address is signed in (its sessions are then signed out) or on the port's allowed list.</summary>
+    public static (bool Ok, string Message) Add(MonitorContext ctx, string? text, int? minutes, string who, string reason, string? ignoreUser = null, string? from = null, bool foreign = false)
     {
         var manager = SecurityManager.Current;
         if (manager is null) return (false, "Blocking is not ready yet. Try again in a moment.");
@@ -146,9 +147,9 @@ internal static class BadIps
         if (!Firewall.TryParseAddress(t, out var number)) return (false, NotAnAddress);
         if (!Firewall.IsPublic(number)) return (false, "Addresses inside your own network, and this server itself, cannot be blocked here.");
         if (minutes is int m && (m < 0 || m > MaxMinutes)) return (false, "Choose a time between 1 minute and one year, or leave it empty to block until you unblock it.");
-        if (SignedInFrom(ctx, t, ignoreUser)) return (false, "Someone is signed in from that address right now, so it was not blocked.");
+        if (!foreign && SignedInFrom(ctx, t, ignoreUser)) return (false, "Someone is signed in from that address right now, so it was not blocked.");
 
-        var reply = manager.Block(t, who);
+        var reply = manager.Block(t, who, foreign);
         var (ok, error) = Outcome(reply);
         if (!ok) return (false, error.Length > 0 ? error : "The address could not be blocked.");
 
@@ -166,10 +167,11 @@ internal static class BadIps
                 Until = minutes is int mm && mm > 0 ? now.AddMinutes(mm).ToString("o") : null,
                 From = string.IsNullOrEmpty(from) ? null : Offenders.Clean(from, 60),
             });
-            if (file.Items.Count > 400) file.Items.RemoveRange(0, file.Items.Count - 400);
+            if (file.Items.Count > Firewall.MaxBlocked) file.Items.RemoveRange(0, file.Items.Count - Firewall.MaxBlocked);   // 4.9: was 400
             Save(file);
         }
         MirrorNow();
+        SharedBlocks.Wake();   // 4.13: told to the service (and so the other servers) within seconds
         return (true, t + " is blocked" + (minutes is int m2 && m2 > 0 ? " for " + Duration(m2) : "") + ".");
     }
 
@@ -215,6 +217,20 @@ internal static class BadIps
             rows.Add(new Row(e.Addr, reason, since, until, e.Auto, mine?.By ?? e.By, mine?.From));
         }
         return rows;
+    }
+
+    /// <summary>4.9: no timed blocks — every block SI Remote made itself for a time is made permanent (until an admin unblocks it). Every monitor pass (cheap: nothing is timed any more once done).</summary>
+    public static void MakePermanent(MonitorContext ctx)
+    {
+        try
+        {
+            foreach (var r in Rows().Where(x => x.From is null && x.Until is not null && x.By == Me).ToList())
+            {
+                var (ok, _) = Add(ctx, r.Addr, null, Me, r.Reason.Length > 0 ? r.Reason : "Blocked automatically");
+                if (ok) Log.Write($"blocked addresses: {r.Addr} made permanent");
+            }
+        }
+        catch (Exception e) { Log.Write($"blocked addresses: timed blocks could not be made permanent ({e.GetType().Name})"); }
     }
 
     /// <summary>Unblocks the addresses whose time is over. Called every 30 seconds.</summary>
@@ -442,7 +458,7 @@ internal sealed class HardenApi : IApiModule, IBackground
         }
         catch (Exception e)
         {
-            Log.Write($"/api/harden failed: {e.GetType().Name}: {e.Message}");
+            Log.Write($"/api/harden failed: {e}");
             reply = MonitorContext.Error("Something went wrong on the server. Try again.", 500);
         }
         return true;
@@ -450,11 +466,17 @@ internal sealed class HardenApi : IApiModule, IBackground
 
     MonitorReply Reply(Caller who, bool ok)
     {
+        // 4.15: each part on its own, so one that fails (logged with where it failed) does not take the other cards down with it
+        static JsonNode? Part(string name, Func<JsonNode> make)
+        {
+            try { return make(); }
+            catch (Exception e) { Log.Write($"/api/harden: {name} failed: {e}"); return null; }
+        }
         var o = new JsonObject
         {
-            ["exeBlock"] = ExeBlock.Describe(),
-            ["webBlock"] = WebBlock.Describe(),
-            ["country"] = CountryList.Describe(),
+            ["exeBlock"] = Part("programs in user folders", ExeBlock.Describe),
+            ["webBlock"] = Part("website filter", WebBlock.Describe),
+            ["country"] = Part("country filter", CountryList.Describe),
             ["badIps"] = BadIpArray(),
             ["canManage"] = who.Main,
         };

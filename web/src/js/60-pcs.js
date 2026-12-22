@@ -15,7 +15,7 @@ function usbInfo(p) {
 }
 /** A second line under the PC's name: the first 8 characters of its certificate and the way it connects, when it has reported them. */
 function pcTag(p) {
-  const parts = [];
+  const parts = ["SI Remote " + (p.clientVer || "version unknown")];   // 4.10: the PC program's version it last reported
   if (p.certFp) parts.push("Certificate " + String(p.certFp).slice(0, 8));
   if (p.linkMode === "direct") parts.push("Direct"); else if (p.linkMode) parts.push("Hosted link");
   return parts.length ? h("span", { class: "pctag", }, parts.join("  ·  ")) : null;

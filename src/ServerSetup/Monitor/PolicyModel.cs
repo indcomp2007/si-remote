@@ -122,7 +122,8 @@ public sealed class SecurityPolicy
 {
     public bool TestBeforeClosing { get; set; } = true;
     public bool LinkWatchdog { get; set; } = true;
-    public bool AutoBlock { get; set; } = true;
+    public bool AutoBlock { get; set; }                  // 4.9: off — the 24-hour blocks are replaced by the permanent ones of the Wrong passwords rules (BruteGuard)
+    public bool AutoBlockOff49 { get; set; }             // 4.9: set once AutoBlock was switched off at the update
     public bool ShowNetwork { get; set; }                // 1.9: the Network page (off unless the main administrator switches it on)
     public MailKinds Mail { get; set; } = new();
     public List<string> Blocked { get; set; } = new();   // addresses blocked by hand (until unblocked)

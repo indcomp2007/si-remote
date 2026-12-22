@@ -159,6 +159,7 @@ public sealed class Policy
         Security.Mail ??= new();
         // 4.6: the e-mail for sign-ins without SI Remote is switched off once at the update; an admin can switch it on again per server
         if (!Security.Mail.M2Off46) { Security.Mail.M2 = false; Security.Mail.M2Off46 = true; }
+        if (!Security.AutoBlockOff49) { Security.AutoBlock = false; Security.AutoBlockOff49 = true; }   // 4.9: no timed blocks
         Security.Mail.To = MailKinds.CleanTo(Security.Mail.To);
         Security.Blocked ??= new();
         Seats ??= new();

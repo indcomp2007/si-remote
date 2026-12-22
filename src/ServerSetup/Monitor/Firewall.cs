@@ -21,7 +21,12 @@ internal static class Firewall
     public const string BlockedRuleName = "SI Remote - blocked addresses";
     /// <summary>2.0: allows the direct link's port (TCP) for the link service. Remote Desktop's own port is never opened by this rule.</summary>
     public const string LinkRuleName = "SI Remote Link";
-    public const int MaxBlocked = 400;
+    /// <summary>4.9: blocks every address outside India (and outside the allowed lists) at the Remote Desktop port. Several rules of this one name.</summary>
+    public const string ForeignRuleName = "SI Remote - outside India";
+    public const string LanRuleName = "SI Remote - office PCs blocked";
+    public const string OtherRuleName = "SI Remote - blocked on other servers";   // 4.13: attackers another server of the account blocked (every port), own list and cap   // 4.10: addresses inside the network blocked after 5 failed sign-ins (every port)
+    public const int MaxBlocked = 10000;  // 4.9: was 400 (blocks are permanent now); written in several rules of the same name. 4.15: was 3,000 (TSTALLY filled it)
+    const int RangesPerRule = 400;        // keeps one netsh command line far below Windows' 32,767 characters
     static string LegacyName(int port, string proto) => $"SI Remote - block public RDP {port} {proto}"; // made by Server Setup's "Block public RDP port"
     static readonly string[] Protocols = { "TCP", "UDP" };
     static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(2);
@@ -47,6 +52,8 @@ internal static class Firewall
     static volatile bool upToDate = true;
     static string? appliedLink, failedLink;     // 2.0: signature of the direct-link rule in effect, and of the one netsh would not take
     static DateTime failedLinkAt = DateTime.MinValue, linkCheckedAt = DateTime.MinValue;
+    static string? appliedForeign, failedForeign;   // 4.9: signature of the India-only rules in effect ("" = none; null = not known yet, so the first pass deletes any old ones), and of the ones netsh would not take
+    static DateTime failedForeignAt = DateTime.MinValue;
 
     /// <summary>
     /// Set by SecurityManager: turns the stored port rule into the one to apply now (a closing that waits for confirmation, emergency access).
@@ -235,6 +242,12 @@ internal static class Firewall
             Run($"advfirewall firewall delete rule name=\"{RuleName}\"");
             Run($"advfirewall firewall delete rule name=\"{BlockedRuleName}\"");
             Run($"advfirewall firewall delete rule name=\"{LinkRuleName}\"");
+            Run($"advfirewall firewall delete rule name=\"{ForeignRuleName}\"");
+            Run($"advfirewall firewall delete rule name=\"{LanRuleName}\"");
+            appliedLan = "";
+            Run($"advfirewall firewall delete rule name=\"{OtherRuleName}\"");
+            appliedOther = "";
+            appliedForeign = "";
             appliedLink = null;
             failedLink = null;
             foreach (var p in port == 3389 ? new[] { 3389 } : new[] { port, 3389 })
@@ -435,21 +448,17 @@ internal static class Firewall
 
     static (bool Ok, string Message) WriteBlocked(int port, List<string> list, string sig)
     {
-        Run($"advfirewall firewall delete rule name=\"{BlockedRuleName}\"");
+        DeleteRule(BlockedRuleName);
         if (list.Count > 0)
         {
-            var remote = string.Join(",", list);   // addresses written by FormatV4 from parsed numbers
-            foreach (var proto in Protocols)
+            var (code, output) = AddChunked(BlockedRuleName, port, list, everyPort: true);   // addresses written by FormatV4 from parsed numbers
+            if (code != 0)
             {
-                var (code, output) = Run($"advfirewall firewall add rule name=\"{BlockedRuleName}\" dir=in action=block protocol={proto} localport={port} remoteip={remote}");
-                if (code != 0)
-                {
-                    appliedBlocked = null;
-                    failedBlocked = sig;
-                    failedBlockedAt = DateTime.Now;
-                    BlockedResult = $"Could not block the addresses: {Short(output, 200)}";
-                    return (false, BlockedResult);
-                }
+                appliedBlocked = null;
+                failedBlocked = sig;
+                failedBlockedAt = DateTime.Now;
+                BlockedResult = $"Could not block the addresses: {Short(output, 200)}";
+                return (false, BlockedResult);
             }
         }
         appliedBlocked = sig;
@@ -457,10 +466,226 @@ internal static class Firewall
         BlockedResult = list.Count switch
         {
             0 => "No addresses are blocked.",
-            1 => $"1 address is blocked at port {port}.",
-            _ => $"{list.Count} addresses are blocked at port {port}.",
+            1 => "1 address is blocked (every port).",
+            _ => $"{list.Count} addresses are blocked (every port).",
         };
         return (true, BlockedResult);
+    }
+
+    /// <summary>4.9: "add rule" of one name, block, inbound, the given port, TCP and UDP, in pieces of <see cref="RangesPerRule"/> entries. The first failure is returned.</summary>
+    static string? appliedLan;
+    static string? appliedOther;   // 4.13: the "blocked on other servers" list in effect (null = rewrite at the next pass)
+
+    /// <summary>
+    /// 4.13: the rule "SI Remote - blocked on other servers": every inbound connection from attackers that another server of the account blocked. Its own rule
+    /// and its own cap (<see cref="SharedBlocks.Max"/>), so shared blocks can never crowd out this server's own. Written only when the list changed.
+    /// </summary>
+    public static (bool Ok, string Message) ApplyOtherServers(IReadOnlyCollection<string> addresses)
+    {
+        var list = addresses.Where(a => TryParseAddress(a, out var v) && IsPublic(v)).Select(a => { TryParseAddress(a, out var v); return FormatV4(v); })
+            .Distinct().OrderBy(x => x, StringComparer.Ordinal).Take(SharedBlocks.Max).ToList();
+        var sig = string.Join(",", list);
+        lock (gate)
+        {
+            if (RemovalUnderway()) return (false, RemovalText);
+            if (appliedOther == sig) return (true, "");
+            DeleteRule(OtherRuleName);
+            if (list.Count > 0)
+            {
+                var r = AddChunked(OtherRuleName, 0, list, everyPort: true);
+                if (r.Code != 0) { appliedOther = null; return (false, "The firewall rule for addresses blocked on other servers could not be written: " + Short(r.Output, 200)); }
+            }
+            appliedOther = sig;
+            return (true, "");
+        }
+    }   // 4.10: the LAN block list in effect (null = not known yet, so the first pass rewrites it)
+
+    /// <summary>
+    /// 4.10 (owner, 12 Dec 2026): the rule "SI Remote - office PCs blocked": every inbound connection (all protocols and ports: Remote Desktop, file
+    /// sharing, everything) from the listed IPv4 addresses inside the network. Written only when the list changed; an empty list deletes the rule.
+    /// </summary>
+    public static (bool Ok, string Message) ApplyLanBlocked(IReadOnlyCollection<string> addresses)
+    {
+        var list = addresses.Where(a => TryParseAddress(a, out var v) && !IsPublic(v) && (v >> 24) != 127).Select(a => { TryParseAddress(a, out var v); return FormatV4(v); })
+            .Distinct().OrderBy(x => x, StringComparer.Ordinal).Take(200).ToList();
+        var sig = string.Join(",", list);
+        lock (gate)
+        {
+            if (RemovalUnderway()) return (false, RemovalText);
+            if (appliedLan == sig) return (true, "");
+            Run($"advfirewall firewall delete rule name=\"{LanRuleName}\"");
+            if (list.Count > 0)
+            {
+                var r = Run($"advfirewall firewall add rule name=\"{LanRuleName}\" dir=in action=block profile=any remoteip={sig}");
+                if (r.Code != 0) { appliedLan = null; return (false, "The firewall rule for office PCs could not be written: " + Short(r.Output, 200)); }
+            }
+            appliedLan = sig;
+            return (true, "");
+        }
+    }
+
+    /// 4.10 (12 Dec 2026): <paramref name="everyPort"/> (the blocked addresses): every protocol and port, not only Remote Desktop. Floods went on after the
+    /// attackers were "blocked" because they also guess passwords over file sharing (445), which a Remote Desktop-only rule leaves open.
+    /// <summary>4.15: why the "outside India" rule could not be written the last time ("" = it was written), for the Security tab.</summary>
+    public static string ForeignNote { get; private set; } = "";
+
+    /// <summary>
+    /// 4.15 (TSTALLY, 13 Dec 2026: the "outside India" rule, about 7,000 ranges, was missing): rules are written through the Windows Firewall API
+    /// (HNetCfg.FwPolicy2) — one call per piece of 1,000 addresses, no command line and no 20-second netsh limit, which large lists hit on busy servers.
+    /// netsh stays as the fallback. Returns null when done, else the error.
+    /// </summary>
+    static string? ComAdd(string name, int port, List<string> remote, bool everyPort)
+    {
+        try
+        {
+            var pt = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            var rt = Type.GetTypeFromProgID("HNetCfg.FWRule");
+            if (pt is null || rt is null) return "the Windows Firewall API is not available";
+            dynamic pol = Activator.CreateInstance(pt)!;
+            const int Piece = 1000;
+            for (var i = 0; i < remote.Count; i += Piece)
+            {
+                var part = string.Join(",", remote.Skip(i).Take(Piece));
+                foreach (var proto in everyPort ? new[] { 256 } : new[] { 6, 17 })
+                {
+                    dynamic r = Activator.CreateInstance(rt)!;
+                    r.Name = name;
+                    r.Description = "SI Remote";
+                    r.Direction = 1;          // inbound
+                    r.Action = 0;             // block
+                    r.Protocol = proto;       // before the ports
+                    if (!everyPort) r.LocalPorts = port.ToString(CultureInfo.InvariantCulture);
+                    r.RemoteAddresses = part;
+                    r.Profiles = 0x7FFFFFFF;  // all
+                    r.Enabled = true;
+                    pol.Rules.Add(r);
+                }
+            }
+            return null;
+        }
+        catch (Exception e) { return e.Message; }
+    }
+
+    /// <summary>4.15: deletes every rule of this name (Windows Firewall API, netsh as the fallback).</summary>
+    static void DeleteRule(string name)
+    {
+        try
+        {
+            var pt = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            if (pt is not null)
+            {
+                dynamic pol = Activator.CreateInstance(pt)!;
+                for (var n = 0; n < 500; n++)
+                {
+                    var any = false;
+                    foreach (var item in (System.Collections.IEnumerable)pol.Rules)
+                    {
+                        dynamic r = item;
+                        if ((string)(r.Name ?? "") == name) { any = true; break; }
+                    }
+                    if (!any) return;
+                    pol.Rules.Remove(name);
+                }
+                return;
+            }
+        }
+        catch (Exception e) { Log.Write($"firewall: rule \"{name}\" could not be deleted through the API ({e.Message}); trying netsh"); }
+        Run($"advfirewall firewall delete rule name=\"{name}\"");
+    }
+
+    static (int Code, string Output) AddChunked(string name, int port, List<string> remote, bool everyPort = false)
+    {
+        var err = ComAdd(name, port, remote, everyPort);
+        if (err is null) { Log.Write($"firewall: rule \"{name}\" written ({remote.Count} addresses)"); return (0, ""); }
+        Log.Write($"firewall: rule \"{name}\" could not be written through the API ({err}); trying netsh");
+        DeleteRule(name);
+        return AddChunkedNetsh(name, port, remote, everyPort);
+    }
+
+    /// <summary>4.15: netsh cuts remoteip= at about 8,000 characters and then says "A specified IP address or address keyword is not valid" (tested 14 Dec 2026:
+    /// 8,059 characters accepted, 10,759 refused). The India rule's 400 ranges were about 11,000. Pieces now stay under 6,000 characters.</summary>
+    const int MaxNetshChars = 6000;
+
+    static List<string> NetshPieces(List<string> remote)
+    {
+        var pieces = new List<string>();
+        var sb = new System.Text.StringBuilder();
+        var n = 0;
+        foreach (var r in remote)
+        {
+            if (n > 0 && (sb.Length + 1 + r.Length > MaxNetshChars || n >= RangesPerRule)) { pieces.Add(sb.ToString()); sb.Clear(); n = 0; }
+            if (n > 0) sb.Append(',');
+            sb.Append(r); n++;
+        }
+        if (n > 0) pieces.Add(sb.ToString());
+        return pieces;
+    }
+
+    static (int Code, string Output) AddChunkedNetsh(string name, int port, List<string> remote, bool everyPort = false)
+    {
+        foreach (var part in NetshPieces(remote))
+        {
+            if (everyPort)
+            {
+                var all = Run($"advfirewall firewall add rule name=\"{name}\" dir=in action=block profile=any remoteip={part}");
+                if (all.Code != 0) return all;
+                continue;
+            }
+            foreach (var proto in Protocols)
+            {
+                var r = Run($"advfirewall firewall add rule name=\"{name}\" dir=in action=block protocol={proto} localport={port} remoteip={part}");
+                if (r.Code != 0) return r;
+            }
+        }
+        return (0, "");
+    }
+
+    /// <summary>
+    /// 4.9: India only. <paramref name="allowed"/> = India's ranges plus the addresses allowed by hand; null = no such rule. Every other public IPv4 address
+    /// is blocked at the Remote Desktop port, except the port's own allowed list (and emergency access, through <see cref="Effective"/>). Private addresses,
+    /// this computer and IPv6 are never touched (IPv6 cannot be placed in a country). Written only when it changed; a refused write is retried after 2 minutes.
+    /// </summary>
+    /// 4.10: <paramref name="portListCounts"/> false (the account's common list of allowed foreign addresses is known): the port's own stored allowed list no
+    /// longer lets an address outside India through, and neither does emergency access (owner, 9 Dec 2026).
+    public static (bool Ok, string Message) ApplyForeign(List<(uint Start, uint End)>? allowed, RdpPortPolicy port, bool portListCounts = true)
+    {
+        lock (gate)
+        {
+            if (RemovalUnderway()) return (false, RemovalText);
+            var rdp = RdpPort();
+            List<string> blocks = new();
+            if (allowed is not null)
+            {
+                var keep = new List<(uint Start, uint End)>(allowed);
+                foreach (var a in EffectiveOf(port).AllowFrom ?? new List<string>())
+                    if (portListCounts && ParseV4(a) is { } r) keep.Add(r);   // 4.10: with the common list known, nothing per server (not even emergency access) opens a hole for a foreign address
+                foreach (var (net, bits) in NotPublic) keep.Add((net, net | (uint.MaxValue >> bits)));
+                ulong next = 0;
+                foreach (var (start, end) in Merge(keep))
+                {
+                    if (start > next) blocks.Add(FormatRange(((uint)next, start - 1)));
+                    next = Math.Max(next, (ulong)end + 1);
+                }
+                if (next <= uint.MaxValue) blocks.Add(FormatRange(((uint)next, uint.MaxValue)));
+            }
+            var sig = allowed is null ? "" : $"{rdp}|{string.Join(",", blocks)}";
+            if (sig == appliedForeign) return (true, sig.Length == 0 ? "off" : $"{blocks.Count} ranges outside India are blocked at port {rdp}.");
+            if (sig == failedForeign && DateTime.Now - failedForeignAt < RetryAfter) return (false, "waiting to try again");
+            DeleteRule(ForeignRuleName);
+            var (code, output) = AddChunked(ForeignRuleName, rdp, blocks);
+            if (code == 0 && blocks.Count > 0 && RuleEnabled(ForeignRuleName) != true) { code = -1; output = "the rule was written but cannot be found in the firewall afterwards"; }   // 4.15: read back
+            ForeignNote = code == 0 ? "" : Short(output, 200);
+            if (code != 0)
+            {
+                appliedForeign = null;
+                failedForeign = sig;
+                failedForeignAt = DateTime.Now;
+                return (false, $"Could not block the addresses outside India: {Short(output, 200)}");
+            }
+            appliedForeign = sig;
+            failedForeign = null;
+            return (true, sig.Length == 0 ? "off" : $"{blocks.Count} ranges outside India are blocked at port {rdp}.");
+        }
     }
 
     static RdpPortPolicy EffectiveOf(RdpPortPolicy p)
@@ -583,6 +808,104 @@ internal static class Firewall
         }
         if (!seen) return RuleShape.Unknown;
         return off ? RuleShape.Off : RuleShape.On;
+    }
+
+    /// <summary>
+    /// 4.12 (12 Dec 2026): reads the firewall back through the Windows Firewall API (the policy that is in effect): whether <paramref name="addr"/> is in an
+    /// enabled inbound block rule of SI Remote ("blocked addresses" or "office PCs blocked"), and anything that makes local rules useless: Group Policy that
+    /// ignores local rules (LocalPolicyModifyState 1), the firewall off for an active profile. InRule null = could not be read. Never throws.
+    /// </summary>
+    public static (bool? InRule, string Note) Verify(string addr)
+    {
+        try
+        {
+            var t = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            if (t is null) return (null, "");
+            dynamic pol = Activator.CreateInstance(t)!;
+            var notes = new List<string>();
+            int types = pol.CurrentProfileTypes;
+            foreach (var (bit, name) in new[] { (1, "domain"), (2, "private"), (4, "public") })
+            {
+                if ((types & bit) == 0) continue;
+                try
+                {
+                    var on = t.InvokeMember("FirewallEnabled", System.Reflection.BindingFlags.GetProperty, null, (object)pol, new object[] { bit });
+                    if (on is bool b && !b) notes.Add($"Windows Firewall is OFF for the active {name} profile — turn it on in SI Remote (the server → Security → Turn on Windows Firewall)");
+                }
+                catch (Exception) { /* left to IsTurnedOff */ }
+            }
+            try
+            {
+                int state = pol.LocalPolicyModifyState;
+                if (state == 1) notes.Add("Group Policy tells Windows to IGNORE firewall rules made on this server (\"Apply local firewall rules: No\"), so SI Remote's blocks have no effect — change the policy or block the address there");
+            }
+            catch (Exception) { /* older Windows */ }
+            bool? found = false;
+            var want = addr + "/";
+            try
+            {
+                foreach (var item in (System.Collections.IEnumerable)pol.Rules)
+                {
+                    dynamic r = item;
+                    string name = r.Name ?? "";
+                    if (name != BlockedRuleName && name != LanRuleName && name != OtherRuleName) continue;
+                    if (!(bool)r.Enabled || (int)r.Direction != 1 || (int)r.Action != 0) continue;   // in = 1, block = 0
+                    string remote = r.RemoteAddresses ?? "";
+                    var list = "," + remote + ",";
+                    if (remote == "*" || list.Contains("," + want, StringComparison.Ordinal) || list.Contains("," + addr + ",", StringComparison.Ordinal)) { found = true; break; }
+                }
+            }
+            catch (Exception e) { found = null; Log.Write($"firewall rules could not be listed ({e.GetType().Name})"); }
+            return (found, string.Join("; ", notes));
+        }
+        catch (Exception e)
+        {
+            Log.Write($"firewall check of {addr} could not be read ({e.GetType().Name})");
+            return (null, "");
+        }
+    }
+
+    /// <summary>4.14: whether an inbound rule of this name exists and is enabled in the policy in effect; null = cannot be read.</summary>
+    public static bool? RuleEnabled(string ruleName)
+    {
+        try
+        {
+            var t = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            if (t is null) return null;
+            dynamic pol = Activator.CreateInstance(t)!;
+            foreach (var item in (System.Collections.IEnumerable)pol.Rules)
+            {
+                dynamic r = item;
+                if ((string)(r.Name ?? "") == ruleName && (bool)r.Enabled) return true;
+            }
+            return false;
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>4.12: writes the blocked-addresses rule again at the next pass (a read-back found an address missing).</summary>
+    public static void ForceRewriteBlocked()
+    {
+        lock (gate) { appliedBlocked = null; failedBlocked = null; BlockedLocked(); }
+    }
+
+    /// <summary>4.13: the firewall was switched on or off by SI Remote: the next <see cref="IsTurnedOff"/> asks Windows again.</summary>
+    public static void ForgetOffState() { lock (gate) offCheckedAt = DateTime.MinValue; }
+
+    static DateTime offCheckedAt = DateTime.MinValue;
+    static bool? offCached;
+
+    /// <summary>4.10: true when Windows Firewall is turned off for the active network profile (then no block of SI Remote has any effect); null = unknown. Checked at most every 5 minutes.</summary>
+    public static bool? IsTurnedOff()
+    {
+        lock (gate)
+        {
+            if (DateTime.UtcNow - offCheckedAt < TimeSpan.FromMinutes(5)) return offCached;
+            offCheckedAt = DateTime.UtcNow;
+            var (code, output) = Run("advfirewall show currentprofile state");
+            offCached = code != 0 ? null : TurnedOff(output);
+            return offCached;
+        }
     }
 
     static bool TurnedOff(string output)
@@ -726,6 +1049,26 @@ internal static class Firewall
         foreach (var (net, bits) in NotPublic)
             if ((v & ~(uint.MaxValue >> bits)) == net) return false;
         return true;
+    }
+
+    /// <summary>
+    /// 4.10: true for an address inside a network or of this computer, which no automatic rule may ever block: IPv4 10/8, 172.16/12, 192.168/16, 127/8,
+    /// 169.254/16, 100.64/10 (and the other ranges that are not on the internet, see <see cref="IsPublic"/>); IPv6 loopback, link-local (fe80::/10),
+    /// unique local (fc00::/7) and site-local. Text that is not an address is false.
+    /// </summary>
+    public static bool IsLan(string? text)
+    {
+        var t = (text ?? "").Trim();
+        if (t.Length == 0 || !IPAddress.TryParse(t, out var ip)) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            return !IsPublic((uint)b[0] << 24 | (uint)b[1] << 16 | (uint)b[2] << 8 | b[3]);
+        }
+        if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return true;
+        var v6 = ip.GetAddressBytes();
+        return v6.Length == 16 && (v6[0] & 0xFE) == 0xFC;
     }
 
     public static string FormatV4(uint v) => $"{v >> 24}.{(v >> 16) & 255}.{(v >> 8) & 255}.{v & 255}";

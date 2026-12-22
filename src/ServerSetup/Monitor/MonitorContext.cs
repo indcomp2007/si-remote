@@ -61,7 +61,7 @@ internal sealed class AlertQueue
             lastRaised[key] = now;
             foreach (var old in lastRaised.Where(p => now - p.Value > TimeSpan.FromHours(6)).Select(p => p.Key).ToList()) lastRaised.Remove(old);
             var id = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
-            items.Add(new Alert(id, kind, text.Length > 300 ? text[..300] : text, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            items.Add(new Alert(id, kind, text.Length > 900 ? text[..900] : text,   /* 4.10: was 300 */ DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 lines?.Select(l => l.Length > 240 ? l[..240] : l).Take(60).ToList()));
             if (items.Count > 40) items.RemoveAt(0);
         }

@@ -177,6 +177,22 @@ function monitorGate(allowOld) {
 }
 const PCS_OF = () => (S.d && S.d.pcs) || [];
 
+/** 4.9: the versions made current in Console → Program versions, one Download each (super-admins: the same /releases routes). */
+async function openDownloads() {
+  const body = h("div", null, skel(2));
+  openDialog({ title: "Download apps", okText: "Close", noCancel: true, body });
+  try {
+    const cur = (await W.get("/releases")).current || {};
+    const rows = [["user", "UserSetup", "PCs of the people who connect"], ["admin", "AdminSetup", "Solution Infotech admins"], ["localadmin", "LocalAdminSetup", "a client's own admins"], ["server", "ServerSetup", "servers"]]
+      .map(([k, name, who]) => h("div", { class: "kvr", "data-kind": k },
+        h("span", { class: "k" }, name, h("span", { class: "muted", style: { display: "block", fontWeight: "400", fontSize: "12px" } }, "For " + who)),
+        h("span", { class: "v" }, cur[k] ? h("a", { class: "wbtn sm", href: BASE + "/releases/file/" + k + "/" + encodeURIComponent(cur[k]), download: name + "-" + cur[k] + ".exe" }, "Download " + cur[k]) : h("span", { class: "muted" }, "No version is current"))));
+    mount(body, rows, h("p", { class: "note", style: { margin: "10px 0 0" } }, "Always the version made current in Console → Program versions."));
+  } catch (e) {
+    mount(body, h("p", { class: "hint2 bad", style: { margin: "0" } }, errText(e)));
+  }
+}
+
 /* ───────────────────────── header ───────────────────────── */
 function drawHeader() {
   const hd = $("#hd"); if (!hd) return;
@@ -195,6 +211,7 @@ function drawHeader() {
     btns.push(h("button", { type: "button", class: cx("btn", S.view === "console" && S.cview !== "devices" && S.cview !== "care" && "on"), onclick: () => go("#/console") }, "Console"));
   }
   if (MULTI && !ONLY) btns.splice(Math.max(0, btns.length - 1), 0, h("button", { type: "button", class: cx("btn", S.view === "console" && S.cview === "care" && "on"), "data-fk": "hd-care", onclick: () => go("#/console/care") }, "Care"));   // 2.9
+  if (MULTI && isSuper()) btns.push(h("button", { type: "button", class: "btn", "data-fk": "hd-dl", onclick: openDownloads }, "Download apps"));   // 4.9
   if (MODE !== "local") btns.push(h("button", { type: "button", class: "btn", onclick: signOut }, "Sign out"));
   mount(hd,
     h("div", { class: "hd-l" },
@@ -303,13 +320,34 @@ function drawServerList() {
   const row = (s, hidden) => {
     const st = srvState(s);
     // 2.5: the client's name under the server's name (muted; hidden on a phone, where the rows are pills)
-    return h("button", { type: "button", class: cx("lrow", s.sub === S.sub && "sel", s.client && "hasc", hidden && "lhide"), "aria-current": s.sub === S.sub ? "true" : null, onclick: () => go("#/s/" + encodeURIComponent(s.sub) + "/" + (isTab(S.tab) ? S.tab : FIRST_TAB())) },
-      h("span", { class: "ln", title: s.label + (s.client ? "  ·  " + s.client : "") }, h("span", { class: "ln1" }, s.label), s.client ? h("span", { class: "ln2" }, s.client) : null), h("span", { class: cx("lst", st.cls) }, st.text), linkTag(s));
+    return h("button", { type: "button", class: cx("lrow", s.sub === S.sub && "sel", "hasc", hidden && "lhide"), "aria-current": s.sub === S.sub ? "true" : null, onclick: () => go("#/s/" + encodeURIComponent(s.sub) + "/" + (isTab(S.tab) ? S.tab : FIRST_TAB())) },
+      h("span", { class: "ln", title: s.label + (s.client ? "  ·  " + s.client : "") }, h("span", { class: "ln1" }, s.label), h("span", { class: "ln2", title: srvVer(s).title, style: srvVer(s).behind ? { color: "#8A5A00" } : null }, [s.client, srvVer(s).text.replace("Server ", "v")].filter(Boolean).join("  ·  "))), h("span", { class: cx("lst", st.cls) }, st.text), linkTag(s), srvFwTag(s));
   };
   // 2.6: grouped by client when any server has one; a search still shows only the matching servers (and only the headers that have some)
   const groups = clientGroups(rows);
   mount(UI.llist, groups.length ? groups.map((g) => [grpHeader(g), g.servers.map((s) => row(s, grpClosed(g.key) && s.sub !== S.sub))]) : rows.map((s) => row(s, false)),
     rows.length ? null : h("div", { class: "empty" }, S.servers.length ? "No server matches." : "No servers yet."));
+}
+
+/** 4.10: the SI Remote Server version a server last reported ("unknown" before it reported one); behind = older than the version made current in Program versions. */
+function srvVer(s) {
+  const v = s && !s.legacy ? String(s.version || "") : "";
+  const behind = !!v && !!(s && s.latestServer) && versionLess(v, s.latestServer);
+  return { text: "Server " + (v || "version unknown"), behind, title: v ? (behind ? "SI Remote Server " + v + " — " + s.latestServer + " is current; it updates in the night window" : "SI Remote Server " + v) : "This server has not reported its SI Remote Server version yet" };
+}
+/** 4.10: the version as a small tag; amber when it is behind. */
+function srvVerTag(s) {
+  const x = srvVer(s);
+  return h("span", { class: "sver", title: x.title, style: { fontSize: "11.5px", fontWeight: "500", padding: "1px 6px", borderRadius: "6px", whiteSpace: "nowrap", marginLeft: "6px",
+    background: x.behind ? "#FDF0D5" : "transparent", color: x.behind ? "#8A5A00" : "var(--muted, #6B6B66)", border: x.behind ? "1px solid #F2D39A" : "1px solid var(--line2, #E4E4E0)" } }, x.text + (x.behind ? " → " + s.latestServer : ""));
+}
+
+/* 4.13: a red "Firewall OFF" tag beside a server whose Windows Firewall is off for a profile in use (stats.fwOff from 4.13 servers). */
+function srvFwTag(s) {
+  const st = s && s.stats;
+  if (!st || st.fwOff !== true) return null;
+  return h("span", { class: "sfw", title: "Windows Firewall is off on this server, so SI Remote's blocks have no effect. Turn it on: open the server → Security.",
+    style: { fontSize: "11.5px", fontWeight: "600", padding: "1px 6px", borderRadius: "6px", whiteSpace: "nowrap", marginLeft: "6px", background: "#FDE2E2", color: "#B42318", border: "1px solid #F5B5B5" } }, "Firewall OFF");
 }
 
 function liveCount() { return S.live && S.live.snapshot && Array.isArray(S.live.snapshot.users) ? S.live.snapshot.users.length : null; }
@@ -323,7 +361,7 @@ function drawTop() {
   if (n !== null) bits.push(plural(n, "person", "people") + " now");
   if (MULTI) bits.push("last report " + ago(s.lastSeen)); else if (S.liveAt) bits.push("updated " + fmtTime(S.liveAt));
   mount(UI.top,
-    h("div", null, orgCrumb(s), h("div", { class: "trow" }, h("span", { class: "stitle" }, s.label), MULTI ? h("span", { class: cx("sstat", st.cls) }, st.text) : null),
+    h("div", null, orgCrumb(s), h("div", { class: "trow" }, h("span", { class: "stitle" }, s.label), srvVerTag(s), srvFwTag(s), MULTI ? h("span", { class: cx("sstat", st.cls) }, st.text) : null),
       h("div", { class: "ssub" }, bits.join("   ·   "))),
     h("button", { type: "button", class: "btn", id: "refreshBtn", onclick: () => refreshAll() }, "Refresh"));
 }
@@ -457,7 +495,7 @@ function parseHash() {
   if (!MULTI) { const t = p[0] === "s" ? p[2] : p[0]; return { view: "servers", tab: isTab(t) ? t : "dashboard" }; }   // "#/security" and "#/s/local/security" both work
   if (p[0] === "orgs") return { view: "orgs" };                                                     // 2.8 (45-orgs.js)
   if (p[0] === "o" && p[1]) return { view: "org", org: p[1], page: p[2] || "", arg: p[3] || "" };
-  if (p[0] === "console") return { view: "console", cview: ["devices", "activity", "updates", "billing", "care", "permissions"].includes(p[1]) ? p[1] : "servers" };   // 2.9: care, permissions
+  if (p[0] === "console") return { view: "console", cview: ["devices", "activity", "updates", "billing", "care", "permissions", "abroad"].includes(p[1]) ? p[1] : "servers" };   // 2.9: care, permissions
   if (p[0] === "s" && p[1]) return { view: "servers", sub: p[1], tab: isTab(p[2]) ? p[2] : FIRST_TAB() };
   return { view: "servers", sub: "", tab: FIRST_TAB() };
 }

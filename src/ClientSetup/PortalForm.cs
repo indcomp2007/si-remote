@@ -97,7 +97,7 @@ internal sealed class PortalForm : Form
         startServer = serverId;
         lockServer = serverId is not null && System.Text.RegularExpressions.Regex.IsMatch(serverId, "^[A-Za-z0-9_-]{1,64}$") ? serverId : null;
         Log.FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIRemote", AppFlavor.DataTag + ".log");
-        Text = Title;
+        Text = $"{Title} {AppInfo.Version}";   // 4.18: the version in the title bar
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         ClientSize = new Size(Math.Min(1120, area.Width - 40), Math.Min(748, area.Height - 60));
         MinimumSize = new Size(Math.Min(900, area.Width), Math.Min(600, area.Height));
